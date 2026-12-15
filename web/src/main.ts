@@ -528,6 +528,7 @@ worker.onmessage = (ev: MessageEvent<FromWorker>) => {
       break;
     }
     case "video-done": {
+      setBar(1, false);
       showProgress(false);
       revoke(videoUrl);
       videoUrl = URL.createObjectURL(m.file);
