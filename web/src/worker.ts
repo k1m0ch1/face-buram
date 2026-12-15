@@ -25,6 +25,8 @@ const post = (m: FromWorker, transfer: Transferable[] = []) =>
 
 let wasm: InitOutput;
 const canceled = new Set<number>();
+// Optional accurate model bytes (kept so a fresh Engine can be built per job).
+let yunetBytes: Uint8Array | null = null;
 
 class Canceled extends Error {}
 
@@ -36,6 +38,10 @@ const ready = (async () => {
 function newEngine(o: Opts, maxSide: number): Engine {
   // Seed comes from the OS CSPRNG via WebCrypto, never from image data.
   const eng = new Engine(crypto.getRandomValues(new Uint8Array(32)));
+  if (o.detector === "yunet" && yunetBytes) {
+    eng.load_yunet(yunetBytes);
+    eng.use_accurate(true);
+  }
   eng.set_detect(o.minFace, o.minScore, maxSide);
   eng.set_options(o.mode, o.color[0], o.color[1], o.color[2], o.ellipse, o.padding, o.strength, o.allowInsecure);
   return eng;
@@ -75,7 +81,7 @@ async function detectImage(id: number, file: File, o: Opts) {
   const { ctx, w, h } = await decodeImage(file);
   const img = ctx.getImageData(0, 0, w, h);
   // Stills: scan at up to 1600 px on the long side (accuracy over speed; video uses far less).
-  const eng = newEngine(o, 1600);
+  const eng = newEngine(o, o.detector === "yunet" ? 960 : 1600);
   try {
     const boxes = Array.from(eng.detect(new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.byteLength), w, h));
     post({ type: "detect-done", id, boxes, w, h, ms: performance.now() - t0 });
@@ -163,7 +169,7 @@ async function processVideo(id: number, file: File, o: Opts) {
   const sp = SPEED[o.speed];
 
   // ── pass 1: scan (small frames, one at a time, decoder back-pressure via the async iterator)
-  const eng = newEngine(o, sp.side);
+  const eng = newEngine(o, o.detector === "yunet" ? Math.min(sp.side, 480) : sp.side);
   let plan: import("./wasm/buram.js").FramePlan | null = null;
   const stamps: number[] = [];
   try {
@@ -363,6 +369,19 @@ self.onmessage = async (ev: MessageEvent<ToWorker>) => {
     return;
   }
   try {
+    if (m.type === "load-model") {
+      try {
+        const probe = new Engine(crypto.getRandomValues(new Uint8Array(32)));
+        probe.load_yunet(new Uint8Array(m.bytes)); // validates it really is YuNet
+        probe.free();
+        yunetBytes = new Uint8Array(m.bytes);
+        post({ type: "model-loaded", id: m.id, ok: true });
+      } catch (e) {
+        yunetBytes = null;
+        post({ type: "model-loaded", id: m.id, ok: false, message: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
     if (m.type === "detect-image") await detectImage(m.id, m.file, m.opts);
     else if (m.type === "censor-image") await censorImage(m.id, m.file, m.opts, m.boxes, m.outType);
     else if (m.type === "video") {

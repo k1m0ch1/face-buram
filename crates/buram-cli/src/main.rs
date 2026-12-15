@@ -1,5 +1,6 @@
 //! `buram` — detect faces in images and videos and censor them irreversibly.
 
+mod det;
 mod image_io;
 mod video;
 
@@ -45,6 +46,12 @@ pub struct Args {
     /// Smallest face to look for, in source pixels
     #[arg(long, default_value_t = 24.0)]
     min_face: f32,
+    /// Face detector: `pico` (embedded, no download) or `yunet` (more accurate; needs --model)
+    #[arg(long, default_value = "pico")]
+    detector: String,
+    /// Path to face_detection_yunet_2023mar.onnx (OpenCV zoo, MIT) for --detector yunet
+    #[arg(long)]
+    model: Option<PathBuf>,
     /// Detector cluster-score threshold. Lower = more sensitive (safer, more false positives)
     #[arg(long, default_value_t = 8.0)]
     min_score: f32,
@@ -78,7 +85,7 @@ pub struct Args {
 }
 
 pub struct Setup {
-    pub detect: DetectParams,
+    pub detect: det::DetSpec,
     pub censor: CensorOptions,
     pub seed: [u8; 32],
 }
@@ -131,14 +138,30 @@ fn build_setup(a: &Args, is_video: bool) -> Result<Setup> {
     let mut seed = [0u8; 32];
     getrandom::fill(&mut seed).map_err(|e| anyhow::anyhow!("no OS randomness: {e}"))?;
     let d = DetectParams::default();
+    let yunet = match a.detector.as_str() {
+        "pico" => None,
+        "yunet" => Some(det::DetSpec::load_model(&a.model)?),
+        o => bail!("unknown detector '{o}' (pico | yunet)"),
+    };
+    // PICO threshold (cluster score ~4..12) mapped onto YuNet's 0..1 score
+    let yunet_score = (0.65 - (a.min_score - 4.0) * 0.0375).clamp(0.3, 0.75);
+    let default_side = match (yunet.is_some(), is_video) {
+        (true, true) => 480,
+        (true, false) => 640,
+        (false, true) => 800,
+        (false, false) => d.max_side,
+    };
     Ok(Setup {
-        detect: DetectParams {
+        detect: det::DetSpec {
+            pico: DetectParams {
+                min_face: a.min_face,
+                min_score: a.min_score,
+                max_side: a.detect_size.unwrap_or(default_side),
+                ..d
+            },
+            yunet,
+            yunet_score,
             min_face: a.min_face,
-            min_score: a.min_score,
-            max_side: a
-                .detect_size
-                .unwrap_or(if is_video { 800 } else { d.max_side }),
-            ..d
         },
         censor: CensorOptions {
             mode,

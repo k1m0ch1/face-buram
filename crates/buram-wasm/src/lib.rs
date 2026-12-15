@@ -8,7 +8,7 @@
 
 use buram_core::{
     Censor, CensorOptions, DetectParams, FaceBox, Mode, PicoDetector, Plan, Shape, Tracker,
-    TrackerConfig,
+    TrackerConfig, YuNet,
 };
 use wasm_bindgen::prelude::*;
 
@@ -38,6 +38,8 @@ fn to_flat(boxes: &[FaceBox]) -> Vec<f32> {
 #[wasm_bindgen]
 pub struct Engine {
     det: PicoDetector,
+    yunet: Option<YuNet>,
+    use_yunet: bool,
     censor: Censor,
     opts: CensorOptions,
     buf: Vec<u8>,
@@ -55,6 +57,8 @@ impl Engine {
             .map_err(|_| err("seed must be exactly 32 random bytes"))?;
         Ok(Engine {
             det: PicoDetector::new(),
+            yunet: None,
+            use_yunet: false,
             censor: Censor::new(seed),
             opts: CensorOptions::default(),
             buf: Vec::new(),
@@ -63,8 +67,35 @@ impl Engine {
         })
     }
 
+    /// Load the optional YuNet ONNX model (downloaded by the page after asking the user).
+    /// Fails if the bytes are not a YuNet model; the PICO detector stays active until
+    /// `use_accurate(true)`.
+    pub fn load_yunet(&mut self, onnx: &[u8]) -> Result<(), JsError> {
+        self.yunet = Some(YuNet::load(onnx).map_err(|e| err(e.to_string()))?);
+        Ok(())
+    }
+
+    pub fn has_yunet(&self) -> bool {
+        self.yunet.is_some()
+    }
+
+    /// Switch between PICO (`false`, default, embedded) and YuNet (`true`, needs `load_yunet`).
+    pub fn use_accurate(&mut self, on: bool) -> Result<(), JsError> {
+        if on && self.yunet.is_none() {
+            return Err(err("the accurate detector model is not loaded"));
+        }
+        self.use_yunet = on;
+        Ok(())
+    }
+
     /// Detector tuning. `max_side = 0` disables downscaling.
     pub fn set_detect(&mut self, min_face: f32, min_score: f32, max_side: u32) {
+        if let Some(y) = self.yunet.as_mut() {
+            // PICO scores are cluster sums (~4..12); map the UI threshold onto YuNet's 0..1 score.
+            y.params.score = (0.65 - (min_score - 4.0) * 0.0375).clamp(0.3, 0.75);
+            y.params.min_face = min_face.min(20.0);
+            y.params.input_side = max_side.clamp(320, 640);
+        }
         self.det.params = DetectParams {
             min_face,
             min_score,
@@ -108,7 +139,10 @@ impl Engine {
 
     /// Size `[w, h]` the detector wants frames scaled to (for `detect_scaled`).
     pub fn detect_size(&self, w: u32, h: u32) -> Vec<u32> {
-        let (a, b) = self.det.detect_size(w, h);
+        let (a, b) = match (self.use_yunet, self.yunet.as_ref()) {
+            (true, Some(y)) => y.detect_size(w, h),
+            _ => self.det.detect_size(w, h),
+        };
         vec![a, b]
     }
 
@@ -117,26 +151,40 @@ impl Engine {
         if rgba.len() != (w as usize) * (h as usize) * 4 {
             return Err(err("rgba length != w*h*4"));
         }
-        Ok(to_flat(&self.det.detect_rgba(rgba, w, h)))
+        self.detect_any(rgba, w, h)
     }
 
     /// Detect using the engine frame buffer (see `frame_ptr`), which must hold the full frame.
     pub fn detect_frame(&mut self) -> Vec<f32> {
         let f = core::mem::take(&mut self.buf);
-        let out = self.det.detect_rgba(&f, self.fw, self.fh);
+        let out = self.detect_any(&f, self.fw, self.fh);
         self.buf = f;
-        to_flat(&out)
+        out.unwrap_or_default()
     }
 
     /// Detect using the frame buffer holding a frame already scaled to `detect_size(src_w, src_h)`;
     /// boxes come back in source coordinates.
     pub fn detect_scaled(&mut self, src_w: u32, src_h: u32) -> Vec<f32> {
         let f = core::mem::take(&mut self.buf);
-        let out = self
-            .det
-            .detect_rgba_scaled(&f, self.fw, self.fh, src_w, src_h);
+        let out = match (self.use_yunet, self.yunet.as_mut()) {
+            (true, Some(y)) => y
+                .detect_rgba_scaled(&f, self.fw, self.fh, src_w, src_h)
+                .unwrap_or_default(),
+            _ => self
+                .det
+                .detect_rgba_scaled(&f, self.fw, self.fh, src_w, src_h),
+        };
         self.buf = f;
         to_flat(&out)
+    }
+
+    fn detect_any(&mut self, rgba: &[u8], w: u32, h: u32) -> Result<Vec<f32>, JsError> {
+        match (self.use_yunet, self.yunet.as_mut()) {
+            (true, Some(y)) => Ok(to_flat(
+                &y.detect_rgba(rgba, w, h).map_err(|e| err(e.to_string()))?,
+            )),
+            _ => Ok(to_flat(&self.det.detect_rgba(rgba, w, h))),
+        }
     }
 
     /// (Re)size the frame buffer to `w*h*4` bytes and return its address in wasm memory.

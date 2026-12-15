@@ -1,6 +1,5 @@
 use crate::{Args, Setup};
 use anyhow::{bail, Context, Result};
-use buram_core::PicoDetector;
 use image::{codecs::jpeg::JpegEncoder, DynamicImage, ImageDecoder, ImageReader};
 use std::{fs::File, io::BufWriter, path::Path};
 
@@ -17,8 +16,7 @@ pub fn run(args: &Args, setup: &Setup, out: &Path) -> Result<()> {
     let (w, h) = (img.width(), img.height());
     let mut rgba = img.into_rgba8().into_raw();
 
-    let mut det = PicoDetector::with_params(setup.detect.clone());
-    let faces = det.detect_rgba(&rgba, w, h);
+    let faces = setup.detect.build()?.detect_full(&rgba, w, h);
     if args.list() {
         for f in &faces {
             println!(

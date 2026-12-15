@@ -6,9 +6,10 @@
 //! Only boxes are kept between passes, so RSS does not grow with video length, and
 //! the tracker gets full hindsight (interpolation + hold-before) for free.
 
+use crate::det::Det;
 use crate::{Args, Setup};
 use anyhow::{bail, Context, Result};
-use buram_core::{PicoDetector, Plan, Tracker, TrackerConfig};
+use buram_core::{Plan, Tracker, TrackerConfig};
 use indicatif::{ProgressBar, ProgressStyle};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -128,12 +129,12 @@ fn bar(len: u64, label: &str, quiet: bool) -> ProgressBar {
     pb
 }
 
-fn spawn_gray_decoder(input: &Path, dw: u32, dh: u32) -> Result<Child> {
+fn spawn_scan_decoder(input: &Path, dw: u32, dh: u32, pix: &str) -> Result<Child> {
     ffmpeg()
         .arg("-i")
         .arg(input)
         .args(["-an", "-sn", "-dn", "-fps_mode", "passthrough", "-vf"])
-        .arg(format!("scale={dw}:{dh}:flags=area,format=gray"))
+        .arg(format!("scale={dw}:{dh}:flags=area,format={pix}"))
         .args(["-f", "rawvideo", "-"])
         .stdout(Stdio::piped())
         .spawn()
@@ -141,17 +142,18 @@ fn spawn_gray_decoder(input: &Path, dw: u32, dh: u32) -> Result<Child> {
 }
 
 fn scan(args: &Args, setup: &Setup, info: &Info) -> Result<Plan> {
-    let probe_det = PicoDetector::with_params(setup.detect.clone());
+    let probe_det = setup.detect.build()?;
     let (dw, dh) = probe_det.detect_size(info.w, info.h);
-    let fsize = (dw * dh) as usize;
+    let (pix, bpp) = probe_det.scan_format();
+    let fsize = (dw * dh) as usize * bpp;
     let threads = args.threads();
     let stride = args.stride() as u64;
 
-    let mut child = spawn_gray_decoder(args.input(), dw, dh)?;
+    let mut child = spawn_scan_decoder(args.input(), dw, dh, pix)?;
     let mut stdout = child.stdout.take().unwrap();
-    let mut detectors: Vec<PicoDetector> = (0..threads)
-        .map(|_| PicoDetector::with_params(setup.detect.clone()))
-        .collect();
+    let mut detectors: Vec<Det> = (0..threads)
+        .map(|_| setup.detect.build())
+        .collect::<Result<_>>()?;
     let mut tracker = Tracker::new(TrackerConfig {
         hold_before: args.hold(),
         hold_after: args.hold(),
@@ -201,7 +203,7 @@ fn scan(args: &Args, setup: &Setup, info: &Info) -> Result<Plan> {
                 {
                     s.spawn(move || {
                         for (r, &slot) in res_chunk.iter_mut().zip(slot_chunk) {
-                            *r = det.detect_gray(&bufs_ref[slot], dw, dh, sw, sh);
+                            *r = det.detect_scaled(&bufs_ref[slot], dw, dh, sw, sh);
                         }
                     });
                 }

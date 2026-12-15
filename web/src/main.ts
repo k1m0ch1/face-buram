@@ -1,5 +1,5 @@
 import "./style.css";
-import type { FromWorker, Mode, Opts, Progress, Speed, ToWorker } from "./types";
+import type { Detector, FromWorker, Mode, Opts, Progress, Speed, ToWorker } from "./types";
 import { INSECURE_MODES, SECURE_MODES } from "./types";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -9,6 +9,7 @@ const worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "modu
 const send = (m: ToWorker) => worker.postMessage(m);
 let reqId = 0;
 let wasmReady = false;
+let modelReady = false; // YuNet bytes are loaded in the worker
 
 worker.onerror = (e) => {
   setStatus(`The worker crashed: ${e.message || "unknown error"}. Reload the page and try again.`, "err");
@@ -66,6 +67,7 @@ function readOpts(): Opts {
     minScore: SENS[Number($<HTMLInputElement>("sens").value)].score,
     minFace: 24,
     speed: $<HTMLSelectElement>("speed").value as Speed,
+    detector: (modelReady ? $<HTMLSelectElement>("detector").value : "pico") as Detector,
   };
 }
 
@@ -95,6 +97,7 @@ let lastDetectScore = -1;
 document.querySelector(".panel")!.addEventListener("input", (e) => {
   refreshOptionUi();
   const t = e.target as HTMLElement;
+  if (t.id === "detector") return; // handled by its own change listener (asks before downloading)
   if (t.id === "sens" || t.id === "speed") {
     // sensitivity changes the detector → re-detect for images
     if (kind === "image" && file && readOpts().minScore !== lastDetectScore) startImage();
@@ -108,6 +111,117 @@ function optionsChanged() {
   clearTimeout(recensorTimer);
   recensorTimer = window.setTimeout(censorImage, 250);
 }
+
+// ───────────────────────── optional accurate detector ─────────────────────────
+const MODEL_URL = "./models/yunet.onnx";
+const MODEL_CACHE = "buram-models-v1";
+const detSel = $<HTMLSelectElement>("detector");
+const detNote = $("detectorNote");
+
+async function cachedModel(): Promise<ArrayBuffer | null> {
+  try {
+    const c = await caches.open(MODEL_CACHE);
+    const r = await c.match(MODEL_URL);
+    return r ? await r.arrayBuffer() : null;
+  } catch {
+    return null;
+  }
+}
+
+function pushModel(bytes: ArrayBuffer): Promise<boolean> {
+  return new Promise((resolve) => {
+    const id = ++reqId;
+    const h = (ev: MessageEvent<FromWorker>) => {
+      if (ev.data.type === "model-loaded" && ev.data.id === id) {
+        worker.removeEventListener("message", h);
+        if (!ev.data.ok) detNote.textContent = `Could not load the model: ${ev.data.message}`;
+        resolve(ev.data.ok);
+      }
+    };
+    worker.addEventListener("message", h);
+    send({ type: "load-model", id, bytes: bytes.slice(0) }); // copy: we keep the original for the cache
+  });
+}
+
+async function downloadModel(): Promise<ArrayBuffer> {
+  const res = await fetch(MODEL_URL);
+  if (!res.ok) throw new Error(`download failed (${res.status})`);
+  const total = Number(res.headers.get("content-length")) || 232589;
+  const reader = res.body!.getReader();
+  const chunks: Uint8Array[] = [];
+  let got = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    got += value.length;
+    detNote.innerHTML = `Downloading… ${Math.round((got / total) * 100)}%<div class="dl-bar"><i style="width:${Math.min(100, (got / total) * 100)}%"></i></div>`;
+  }
+  const out = new Uint8Array(got);
+  let o = 0;
+  for (const c of chunks) {
+    out.set(c, o);
+    o += c.length;
+  }
+  try {
+    await (await caches.open(MODEL_CACHE)).put(MODEL_URL, new Response(out.slice(), { headers: { "content-type": "application/octet-stream" } }));
+  } catch {
+    /* cache is optional */
+  }
+  return out.buffer;
+}
+
+async function chooseAccurate() {
+  if (modelReady) {
+    detNote.textContent = "Accurate finder active (runs on your device).";
+    return afterDetectorChange();
+  }
+  const cached = await cachedModel();
+  let bytes = cached;
+  if (!bytes) {
+    // ask first — never download silently
+    const dlg = $<HTMLDialogElement>("modelDlg");
+    const answer: string = await new Promise((resolve) => {
+      dlg.addEventListener("close", () => resolve(dlg.returnValue), { once: true });
+      dlg.returnValue = "cancel";
+      dlg.showModal();
+    });
+    if (answer !== "ok") {
+      detSel.value = "pico";
+      detNote.textContent = "Staying with the standard finder.";
+      return;
+    }
+    detSel.disabled = true;
+    try {
+      bytes = await downloadModel();
+    } catch (e) {
+      detSel.disabled = false;
+      detSel.value = "pico";
+      detNote.textContent = `Couldn't download the model (${e instanceof Error ? e.message : e}). Using the standard finder.`;
+      return;
+    }
+    detSel.disabled = false;
+  }
+  modelReady = await pushModel(bytes);
+  if (!modelReady) {
+    detSel.value = "pico";
+    return;
+  }
+  detNote.textContent = "Accurate finder active (runs on your device).";
+  afterDetectorChange();
+}
+
+function afterDetectorChange() {
+  if (kind === "image" && file) startImage();
+}
+
+detSel.addEventListener("change", () => {
+  if (detSel.value === "yunet") void chooseAccurate();
+  else {
+    detNote.textContent = "Standard works best on faces looking at the camera.";
+    afterDetectorChange();
+  }
+});
 
 // ───────────────────────── helpers ─────────────────────────
 function setStatus(text: string, cls: "" | "err" | "ok" = "") {

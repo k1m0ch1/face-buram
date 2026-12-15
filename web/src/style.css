@@ -582,3 +582,38 @@ video {
 .small {
   font-size: 13px;
 }
+
+dialog {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--panel);
+  color: var(--text);
+  max-width: 460px;
+  padding: 20px 22px;
+}
+dialog::backdrop {
+  background: rgb(0 0 0 / 0.6);
+}
+dialog h2 {
+  margin: 0 0 8px;
+  font-size: 18px;
+}
+.dlg-actions {
+  display: flex;
+  gap: 10px;
+  justify-content: flex-end;
+  margin-top: 16px;
+}
+.dl-bar {
+  height: 6px;
+  border-radius: 9px;
+  background: var(--panel2);
+  overflow: hidden;
+}
+.dl-bar i {
+  display: block;
+  height: 100%;
+  width: 0;
+  background: var(--accent);
+  transition: width 0.15s;
+}

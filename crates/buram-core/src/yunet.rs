@@ -1,0 +1,227 @@
+//! YuNet face detector (libfacedetection / OpenCV zoo `face_detection_yunet_2023mar.onnx`,
+//! MIT). A ~230 KB conv net, noticeably better than PICO on turned / small / blurred faces.
+//!
+//! Optional: the model is **not** embedded. The browser asks the user before downloading it,
+//! the CLI takes `--model path.onnx`.
+//!
+//! Pre-processing follows OpenCV: BGR, raw 0..255 floats (no mean/std), planar NCHW, size a
+//! multiple of 32. Decoding per stride s ∈ {8,16,32}: score = sqrt(cls·obj);
+//! box centre = (col + dx)·s, size = exp(dw)·s.
+
+use crate::geom::FaceBox;
+use crate::onnx::{Model, OnnxError, Runner};
+
+pub struct YuNet {
+    model: Model,
+    runner: Runner,
+    input: Vec<f32>,
+    pub params: YuNetParams,
+}
+
+#[derive(Clone, Debug)]
+pub struct YuNetParams {
+    /// Longer side the frame is scaled to (rounded up to ×32). Smaller = faster, misses small faces.
+    pub input_side: u32,
+    /// Minimum score. Lower = more sensitive.
+    pub score: f32,
+    pub nms_iou: f32,
+    /// Smallest face side in source pixels.
+    pub min_face: f32,
+}
+
+impl Default for YuNetParams {
+    fn default() -> Self {
+        Self {
+            input_side: 480,
+            score: 0.5,
+            nms_iou: 0.3,
+            min_face: 16.0,
+        }
+    }
+}
+
+const STRIDES: [usize; 3] = [8, 16, 32];
+
+impl YuNet {
+    pub fn load(onnx: &[u8]) -> Result<Self, OnnxError> {
+        let model = Model::parse(onnx)?;
+        let names = model.output_names();
+        for kind in ["cls", "obj", "bbox"] {
+            for s in STRIDES {
+                let want = format!("{kind}_{s}");
+                if !names.contains(&want.as_str()) {
+                    return Err(OnnxError(format!(
+                        "this does not look like YuNet (missing output '{want}')"
+                    )));
+                }
+            }
+        }
+        Ok(Self {
+            model,
+            runner: Runner::default(),
+            input: Vec::new(),
+            params: YuNetParams::default(),
+        })
+    }
+
+    /// Scale factor applied to a `w`×`h` frame before the net (long side → `input_side`).
+    fn scale_for(&self, w: u32, h: u32) -> f32 {
+        self.params.input_side.max(64) as f32 / w.max(h).max(1) as f32
+    }
+
+    /// Network input size (×32, padded) and the scale used for a `w`×`h` frame.
+    pub fn net_size(&self, w: u32, h: u32) -> (u32, u32, f32) {
+        let scale = self.scale_for(w, h);
+        let nw = ((w as f32 * scale).round() as u32).max(32).div_ceil(32) * 32;
+        let nh = ((h as f32 * scale).round() as u32).max(32).div_ceil(32) * 32;
+        (nw, nh, scale)
+    }
+
+    /// Size a caller should pre-scale a `w`×`h` frame to (never upscales) so that
+    /// [`YuNet::detect_rgba_scaled`] does no further resampling work.
+    pub fn detect_size(&self, w: u32, h: u32) -> (u32, u32) {
+        let s = self.scale_for(w, h).min(1.0);
+        (
+            ((w as f32 * s).round() as u32).max(1),
+            ((h as f32 * s).round() as u32).max(1),
+        )
+    }
+
+    /// Detect on an RGBA frame already scaled to [`YuNet::detect_size`] from a
+    /// `src_w`×`src_h` source. Boxes are returned in source pixels.
+    pub fn detect_rgba_scaled(
+        &mut self,
+        rgba: &[u8],
+        w: u32,
+        h: u32,
+        src_w: u32,
+        src_h: u32,
+    ) -> Result<Vec<FaceBox>, OnnxError> {
+        let mut v = self.detect_rgba(rgba, w, h)?;
+        let (sx, sy) = (
+            src_w as f32 / w.max(1) as f32,
+            src_h as f32 / h.max(1) as f32,
+        );
+        for b in &mut v {
+            b.x *= sx;
+            b.y *= sy;
+            b.w *= sx;
+            b.h *= sy;
+        }
+        Ok(v)
+    }
+
+    /// Detect on an RGBA frame. Boxes are in source pixels.
+    pub fn detect_rgba(&mut self, rgba: &[u8], w: u32, h: u32) -> Result<Vec<FaceBox>, OnnxError> {
+        if rgba.len() != (w as usize) * (h as usize) * 4 {
+            return Err(OnnxError("rgba length mismatch".into()));
+        }
+        if w == 0 || h == 0 {
+            return Ok(Vec::new());
+        }
+        let (nw, nh, scale) = self.net_size(w, h);
+        let (nwu, nhu) = (nw as usize, nh as usize);
+        // area-average resample straight into planar BGR; padding stays 0
+        self.input.clear();
+        self.input.resize(3 * nwu * nhu, 0.0);
+        let dw = ((w as f32 * scale).round() as usize).clamp(1, nwu);
+        let dh = ((h as f32 * scale).round() as usize).clamp(1, nhu);
+        let (wu, hu) = (w as usize, h as usize);
+        for dy in 0..dh {
+            let y0 = dy * hu / dh;
+            let y1 = ((dy + 1) * hu / dh).max(y0 + 1).min(hu);
+            for dx in 0..dw {
+                let x0 = dx * wu / dw;
+                let x1 = ((dx + 1) * wu / dw).max(x0 + 1).min(wu);
+                let mut sum = [0u32; 3];
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let p = (y * wu + x) * 4;
+                        sum[0] += rgba[p] as u32;
+                        sum[1] += rgba[p + 1] as u32;
+                        sum[2] += rgba[p + 2] as u32;
+                    }
+                }
+                let cnt = ((y1 - y0) * (x1 - x0)) as f32;
+                let o = dy * nwu + dx;
+                self.input[o] = sum[2] as f32 / cnt; // B
+                self.input[nwu * nhu + o] = sum[1] as f32 / cnt; // G
+                self.input[2 * nwu * nhu + o] = sum[0] as f32 / cnt; // R
+            }
+        }
+        let out = self
+            .runner
+            .run(&self.model, [1, 3, nhu, nwu], &self.input)?;
+        let mut cands: Vec<FaceBox> = Vec::new();
+        for s in STRIDES {
+            let cols = nwu / s;
+            let (cls, obj, bb) = (
+                out.get(&format!("cls_{s}")),
+                out.get(&format!("obj_{s}")),
+                out.get(&format!("bbox_{s}")),
+            );
+            let (Some(cls), Some(obj), Some(bb)) = (cls, obj, bb) else {
+                return Err(OnnxError("missing detector outputs".into()));
+            };
+            let n = cls.1.len();
+            if obj.1.len() != n || bb.1.len() != n * 4 {
+                return Err(OnnxError("unexpected output sizes".into()));
+            }
+            for i in 0..n {
+                let score = (cls.1[i].clamp(0.0, 1.0) * obj.1[i].clamp(0.0, 1.0)).sqrt();
+                if score < self.params.score {
+                    continue;
+                }
+                let (r, c) = (i / cols, i % cols);
+                let b = &bb.1[i * 4..i * 4 + 4];
+                let sf = s as f32;
+                let (cx, cy) = ((c as f32 + b[0]) * sf, (r as f32 + b[1]) * sf);
+                let (bw, bh) = (b[2].exp() * sf, b[3].exp() * sf);
+                let inv = 1.0 / scale;
+                let fb = FaceBox::new(
+                    (cx - bw * 0.5) * inv,
+                    (cy - bh * 0.5) * inv,
+                    bw * inv,
+                    bh * inv,
+                    score * 100.0, // scale to the PICO-ish score range used by the tracker
+                );
+                if fb.w >= self.params.min_face && fb.h >= self.params.min_face {
+                    cands.push(fb);
+                }
+            }
+        }
+        self.runner.recycle(out);
+        Ok(nms(cands, self.params.nms_iou))
+    }
+}
+
+fn nms(mut c: Vec<FaceBox>, iou: f32) -> Vec<FaceBox> {
+    c.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let mut keep: Vec<FaceBox> = Vec::new();
+    for b in c {
+        if keep.iter().all(|k| k.iou(&b) <= iou) {
+            keep.push(b);
+        }
+    }
+    keep
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nms_keeps_best_of_overlaps() {
+        let a = FaceBox::new(0.0, 0.0, 10.0, 10.0, 90.0);
+        let b = FaceBox::new(1.0, 1.0, 10.0, 10.0, 80.0);
+        let c = FaceBox::new(50.0, 50.0, 10.0, 10.0, 70.0);
+        let k = nms(vec![b, c, a], 0.3);
+        assert_eq!(k.len(), 2);
+        assert_eq!(k[0].score, 90.0);
+    }
+
+    #[test]
+    fn rejects_non_yunet() {
+        assert!(YuNet::load(b"hello").is_err());
+    }
+}

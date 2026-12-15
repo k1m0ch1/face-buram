@@ -1,5 +1,6 @@
 export type Mode = "solid" | "noise" | "synthetic-blur" | "emoji" | "pixelate" | "blur";
 export type Speed = "fast" | "balanced" | "thorough";
+export type Detector = "pico" | "yunet";
 
 export interface Opts {
   mode: Mode;
@@ -14,6 +15,7 @@ export interface Opts {
   minScore: number;
   minFace: number;
   speed: Speed;
+  detector: Detector;
 }
 
 export const SECURE_MODES: Mode[] = ["solid", "noise", "synthetic-blur", "emoji"];
@@ -23,6 +25,7 @@ export type ToWorker =
   | { type: "detect-image"; id: number; file: File; opts: Opts }
   | { type: "censor-image"; id: number; file: File; opts: Opts; boxes: number[]; outType: string }
   | { type: "video"; id: number; file: File; opts: Opts }
+  | { type: "load-model"; id: number; bytes: ArrayBuffer }
   | { type: "cancel"; id: number }
   | { type: "cleanup" };
 
@@ -37,6 +40,7 @@ export interface Progress {
 export type FromWorker =
   | { type: "ready"; version: string; wasmKB: number }
   | { type: "progress"; id: number; p: Progress }
+  | { type: "model-loaded"; id: number; ok: boolean; message?: string }
   | { type: "detect-done"; id: number; boxes: number[]; w: number; h: number; ms: number }
   | { type: "image-done"; id: number; blob: Blob; w: number; h: number; ms: number }
   | {

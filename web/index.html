@@ -119,6 +119,15 @@
           </div>
 
           <div class="row col">
+            <label for="detector">Face finder</label>
+            <select id="detector">
+              <option value="pico">Standard — built in, instant</option>
+              <option value="yunet">Accurate — finds more (230 KB download)</option>
+            </select>
+            <small id="detectorNote">Standard works best on faces looking at the camera.</small>
+          </div>
+
+          <div class="row col">
             <label for="sens">Detection <output id="sensOut">Safe</output></label>
             <input id="sens" type="range" min="0" max="2" step="1" value="1" />
             <small>“Very safe” also covers a few non-faces, so fewer real faces slip through.</small>
@@ -164,6 +173,24 @@
         </p>
       </section>
     </main>
+
+    <dialog id="modelDlg" aria-labelledby="modelTitle">
+      <form method="dialog">
+        <h2 id="modelTitle">Download the accurate face finder?</h2>
+        <p>
+          This is a small neural network (<strong>YuNet</strong>, MIT licence, <strong id="modelSize">≈ 230 KB</strong>). It
+          finds faces turned sideways or looking down far more often than the built-in finder.
+        </p>
+        <p class="note">
+          It is downloaded once from this site, kept in your browser cache, and run on your device. Your photos and
+          videos are still never uploaded.
+        </p>
+        <div class="dlg-actions">
+          <button value="cancel" class="btn ghost" id="modelNo">No, keep standard</button>
+          <button value="ok" class="btn primary" id="modelYes">Download &amp; use</button>
+        </div>
+      </form>
+    </dialog>
 
     <script type="module" src="/src/main.ts"></script>
   </body>
