@@ -8,6 +8,15 @@ Test thoroughly, actually run things:
    and on the real video C:/Users/k1m0c/Videos/lv_0_20261215195858.mp4 (write outputs to a temp dir, never into the repo).
    Check: faces actually covered (extract frames with ffmpeg and LOOK at them), no 1-frame face flashes, audio kept,
    metadata stripped (ffprobe / exiftool-like checks), each mode works, insecure modes gated.
+2b. DETECTION RECALL BENCHMARK (mandatory, the orchestrator verified PICO-only misses many faces on the real video):
+   Ground truth: faces are visible at roughly 0:01-0:05 (pull-up bar, small face), 0:06-0:10 (close-up boy push-up),
+   0:12-0:14, 0:19-0:28 (push-ups by the TV timer, side/tilted faces), 0:30-0:31, 0:34-0:41 (kids at gaming PC, side view),
+   0:55-0:57 (two kids eating on the mat). Food/street/masjid scenes (0:41-0:55) contain NO faces.
+   Extract 1 frame every 0.5 s from the CLI output (default settings) and inspect them. Report as a critical finding if
+   any clearly visible face is uncovered in >10% of sampled face frames, or if there are recurring false boxes on food,
+   whiteboard, floor. The fix may require a stronger detector: e.g. embedding the ~230 KB YuNet ONNX (libfacedetection,
+   BSD-3/MIT-compatible) and running it with a pure-Rust runtime (tract) in BOTH CLI and WASM, keeping PICO as the
+   ultra-light option; also skin-tone/temporal checks to reject false positives. Measure WASM size impact.
 3. Irreversibility: verify secure modes output does not depend on original pixels (e.g. censor two different images
    with identical boxes → censored regions must be statistically independent of the input; noise not seeded from image).
 4. Memory: measure CLI peak RSS on the video (e.g. powershell Get-Process peak working set, or /usr/bin/time if available).
