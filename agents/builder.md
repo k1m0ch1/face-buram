@@ -23,6 +23,22 @@ Test images: create your own from public-domain sources or the pico-detect asset
    Optional models go to R2 bucket face-buram-assets: `npx wrangler r2 object put face-buram-assets/<key> --file <f> --remote`
    and need a public URL / CORS; if you cannot make R2 public via wrangler, serve the model as a static asset instead and note it.
 
+## Build environment gotcha
+In Git Bash, `/c/Program Files/Rust stable MSVC 1.99/bin` is on PATH before rustup and its `link.exe` collides with coreutils `link`.
+Always run `export PATH="$HOME/.cargo/bin:$PATH"` first (uses the GNU toolchain, which links fine).
+
+## Detection quality gate (non-negotiable)
+The user's reference censor `C:/Users/k1m0c/Videos/lv_0_20261215195858_censored.mp4` is the quality bar. Ground-truth boxes:
+`C:/Users/k1m0c/Videos/lv_0_20261215195858.gt.json`. Score any build with:
+`buram <video> -m solid --color ff00ff -o %TEMP%/o.mp4 -y && python bench/score.py %TEMP%/o.mp4 <gt.json>`
+Target with DEFAULT settings: recall ≥ 0.95, longest_leak_s ≤ 0.3, fp_frames ≤ 30. Paste the score in the issue when closing.
+NEVER commit the video, the gt.json, or any frame/crop of it (children's faces).
+
+## Secrets
+Never commit secrets: no API keys, tokens, `.env`, wrangler/pi/ccs config, `~/.pi/agent/models.json` contents.
+Before every commit run: `git diff --cached | grep -nE '(gho_|ghp_|github_pat_|AKIA|PRIVATE KEY|oauth_token|apiKey|sk-[A-Za-z0-9]{20,})'` and abort if anything matches.
+The Cloudflare account ID is not a secret (fine in wrangler.toml).
+
 ## Hard requirements
 - Rust for all detection + censoring logic (buram-core); CLI + WASM share it.
 - Default detector needs NO model download (PICO embedded). Any heavier model: UI asks user before downloading.

@@ -2,6 +2,7 @@
 # face-buram agent loop: builder -> (tech eval + user eval) -> repeat until both findings files are empty.
 set -u
 cd "$(dirname "$0")/.."
+export PATH="$HOME/.cargo/bin:$PATH"   # rustup GNU toolchain; MSVC rust on PATH breaks linking in git-bash
 mkdir -p .agent-logs
 export CLOUDFLARE_ACCOUNT_ID=112032d213d30ee5c87061e4923c60d3
 MAX_ROUNDS=${MAX_ROUNDS:-12}

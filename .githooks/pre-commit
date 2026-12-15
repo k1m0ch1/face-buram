@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Block commits that contain secrets or the user's private media.
+if git diff --cached -U0 -- . ':!.githooks' ':!agents/*.md' | grep '^+' | grep -nE '(gho_|ghp_|github_pat_|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY|oauth_token|"apiKey"|sk-[A-Za-z0-9]{20,}|xox[bap]-)'; then
+  echo "pre-commit: possible secret in staged changes, commit blocked." >&2; exit 1; fi
+if git diff --cached --name-only | grep -iE '(lv_0_2026|\.gt\.json$|\.env$|\.mp4$|\.mov$)'; then
+  echo "pre-commit: private media / env file staged, commit blocked." >&2; exit 1; fi

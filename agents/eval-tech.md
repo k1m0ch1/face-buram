@@ -17,6 +17,12 @@ Test thoroughly, actually run things:
    whiteboard, floor. The fix may require a stronger detector: e.g. embedding the ~230 KB YuNet ONNX (libfacedetection,
    BSD-3/MIT-compatible) and running it with a pure-Rust runtime (tract) in BOTH CLI and WASM, keeping PICO as the
    ultra-light option; also skin-tone/temporal checks to reject false positives. Measure WASM size impact.
+2c. Score with the benchmark (authoritative): ground truth C:/Users/k1m0c/Videos/lv_0_20261215195858.gt.json, derived from the
+   user-approved reference C:/Users/k1m0c/Videos/lv_0_20261215195858_censored.mp4. Run the CLI with DEFAULT settings plus
+   `-m solid --color ff00ff`, then `python bench/score.py <out.mp4> <gt.json>`. Gate: recall >= 0.95, longest_leak_s <= 0.3,
+   fp_frames <= 30. Anything worse is a critical finding with the numbers. Also compare visually against the reference.
+2d. Secrets: scan `git log -p --all` for tokens/keys (gho_, ghp_, github_pat_, AKIA, PRIVATE KEY, oauth_token, apiKey, sk-...),
+   and ensure no media of the user's video / gt.json is tracked. Any hit = critical finding.
 3. Irreversibility: verify secure modes output does not depend on original pixels (e.g. censor two different images
    with identical boxes → censored regions must be statistically independent of the input; noise not seeded from image).
 4. Memory: measure CLI peak RSS on the video (e.g. powershell Get-Process peak working set, or /usr/bin/time if available).
