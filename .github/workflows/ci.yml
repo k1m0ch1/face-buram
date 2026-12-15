@@ -30,4 +30,4 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: cd web && npm ci && npm run build
+      - run: cd web && npm ci && npm run build && node scripts/wasm-smoke.mjs

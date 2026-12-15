@@ -21,5 +21,6 @@ strip = true
 # Size/speed balanced build for the browser
 [profile.wasm]
 inherits = "release"
+strip = false # wasm-bindgen needs target_features; wasm-opt strips
 opt-level = "s"
 panic = "abort"

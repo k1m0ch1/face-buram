@@ -255,6 +255,28 @@ impl PicoDetector {
         out
     }
 
+    /// Detect on an RGBA frame that the caller already scaled to [`PicoDetector::detect_size`]
+    /// (`w`×`h`) from a `src_w`×`src_h` source. Boxes are returned in source pixels.
+    pub fn detect_rgba_scaled(
+        &mut self,
+        rgba: &[u8],
+        w: u32,
+        h: u32,
+        src_w: u32,
+        src_h: u32,
+    ) -> Vec<FaceBox> {
+        assert_eq!(
+            rgba.len(),
+            (w as usize) * (h as usize) * 4,
+            "rgba length mismatch"
+        );
+        let mut luma = core::mem::take(&mut self.luma);
+        downscale_luma(rgba, w, h, w, h, &mut luma);
+        let out = self.detect_gray(&luma, w, h, src_w, src_h);
+        self.luma = luma;
+        out
+    }
+
     /// Detect on an 8-bit gray image `gw`×`gh` that is a downscaled version of a
     /// `src_w`×`src_h` frame. Boxes are returned in *source* pixels.
     pub fn detect_gray(
