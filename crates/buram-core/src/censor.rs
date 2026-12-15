@@ -256,7 +256,7 @@ impl Censor {
         let gdim = cells + 1;
         self.grid.resize(gdim * gdim * 3, 0);
         self.rng.fill_bytes(&mut self.grid);
-        let amp = 30.0 + 70.0 * strength;
+        let amp = 18.0 + 42.0 * strength;
         let (rw, rh) = (reg.w() as f32, reg.h() as f32);
         for y in reg.y0..reg.y1 {
             let Some((s, e)) = reg.span(y) else { continue };

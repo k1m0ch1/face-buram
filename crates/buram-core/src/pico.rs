@@ -221,6 +221,22 @@ impl PicoDetector {
         &self.cascade
     }
 
+    /// Size of the grayscale image detection runs on for a `w`×`h` source
+    /// (longer side capped at `params.max_side`). Callers that already have a scaled gray
+    /// frame (e.g. ffmpeg `scale,format=gray`) must produce exactly this size for
+    /// [`PicoDetector::detect_gray`].
+    pub fn detect_size(&self, w: u32, h: u32) -> (u32, u32) {
+        let long = w.max(h);
+        if self.params.max_side == 0 || long <= self.params.max_side {
+            return (w, h);
+        }
+        let r = long as f32 / self.params.max_side as f32;
+        (
+            ((w as f32 / r).round() as u32).max(1),
+            ((h as f32 / r).round() as u32).max(1),
+        )
+    }
+
     /// Detect faces in an RGBA8 frame (`w*h*4` bytes). Boxes are in source pixels.
     pub fn detect_rgba(&mut self, rgba: &[u8], w: u32, h: u32) -> Vec<FaceBox> {
         assert_eq!(
@@ -231,26 +247,43 @@ impl PicoDetector {
         if w == 0 || h == 0 {
             return Vec::new();
         }
-        let long = w.max(h);
-        let ratio = if self.params.max_side > 0 && long > self.params.max_side {
-            long as f32 / self.params.max_side as f32
-        } else {
-            1.0
-        };
-        let dw = ((w as f32 / ratio).round() as u32).max(1);
-        let dh = ((h as f32 / ratio).round() as u32).max(1);
-        downscale_luma(rgba, w, h, dw, dh, &mut self.luma);
-        let (sx, sy) = (w as f32 / dw as f32, h as f32 / dh as f32);
+        let (dw, dh) = self.detect_size(w, h);
+        let mut luma = core::mem::take(&mut self.luma);
+        downscale_luma(rgba, w, h, dw, dh, &mut luma);
+        let out = self.detect_gray(&luma, dw, dh, w, h);
+        self.luma = luma;
+        out
+    }
+
+    /// Detect on an 8-bit gray image `gw`×`gh` that is a downscaled version of a
+    /// `src_w`×`src_h` frame. Boxes are returned in *source* pixels.
+    pub fn detect_gray(
+        &mut self,
+        gray: &[u8],
+        gw: u32,
+        gh: u32,
+        src_w: u32,
+        src_h: u32,
+    ) -> Vec<FaceBox> {
+        assert_eq!(
+            gray.len(),
+            (gw as usize) * (gh as usize),
+            "gray length mismatch"
+        );
+        if gw == 0 || gh == 0 {
+            return Vec::new();
+        }
+        let (sx, sy) = (src_w as f32 / gw as f32, src_h as f32 / gh as f32);
         let min_size = (self.params.min_face / sx.max(sy)).max(16.0);
-        let max_size = (dw.min(dh) as f32 * self.params.max_face_frac).max(min_size);
-        self.scan(dw as usize, dh as usize, min_size, max_size);
+        let max_size = (gw.min(gh) as f32 * self.params.max_face_frac).max(min_size);
+        self.scan(gray, gw as usize, gh as usize, min_size, max_size);
         self.cluster()
             .into_iter()
             .map(|b| FaceBox::new(b.x * sx, b.y * sy, b.w * sx, b.h * sy, b.score))
             .collect()
     }
 
-    fn scan(&mut self, w: usize, h: usize, min_size: f32, max_size: f32) {
+    fn scan(&mut self, gray: &[u8], w: usize, h: usize, min_size: f32, max_size: f32) {
         self.hits.clear();
         let mut size = min_size;
         while size <= max_size {
@@ -262,7 +295,7 @@ impl PicoDetector {
             while cy <= y_end {
                 let mut cx = half;
                 while cx <= x_end {
-                    if let Some(score) = self.cascade.classify(&self.luma, w, h, cx, cy, s) {
+                    if let Some(score) = self.cascade.classify(gray, w, h, cx, cy, s) {
                         self.hits.push(Hit {
                             cx: cx as f32,
                             cy: cy as f32,
