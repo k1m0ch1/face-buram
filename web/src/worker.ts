@@ -291,7 +291,7 @@ async function processVideo(id: number, file: File, o: Opts) {
       },
     },
     // Metadata: do NOT copy the input's tags (title, GPS, device, creation time…).
-    tags: {},
+    tags: { creationTime: null },
     audio: {},
     showWarnings: false,
   });
