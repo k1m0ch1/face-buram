@@ -1,0 +1,15 @@
+[package]
+name = "buram-wasm"
+description = "wasm-bindgen bindings for buram-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+buram-core.workspace = true
+wasm-bindgen = "=0.2.130"

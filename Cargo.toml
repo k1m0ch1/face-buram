@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = ["crates/buram-core", "crates/buram-cli", "crates/buram-wasm"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/k1m0ch1/face-buram"
+rust-version = "1.80"
+
+[workspace.dependencies]
+buram-core = { path = "crates/buram-core" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+
+# Size/speed balanced build for the browser
+[profile.wasm]
+inherits = "release"
+opt-level = "s"
+panic = "abort"

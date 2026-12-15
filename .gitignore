@@ -1,6 +1,11 @@
+.agent-logs/
+.agent-logs-loop.out
 target/
 node_modules/
 web/dist/
-web/pkg/
-*.log
-.agent-logs/
+web/src/wasm/
+.wrangler/
+*.mp4
+*.mov
+*.mkv
+/tmp/

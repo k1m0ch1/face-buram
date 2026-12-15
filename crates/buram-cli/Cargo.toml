@@ -1,0 +1,15 @@
+[package]
+name = "buram"
+description = "Detect faces in images/videos and censor them irreversibly."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "buram"
+path = "src/main.rs"
+
+[dependencies]
+buram-core.workspace = true
