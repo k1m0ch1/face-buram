@@ -9,3 +9,4 @@ web/src/wasm/
 *.mov
 *.mkv
 /tmp/
+crates/*/tests/data/
