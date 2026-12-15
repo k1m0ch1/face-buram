@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>buram — censor faces in photos & videos, irreversibly</title>
+    <meta
+      name="description"
+      content="Detect faces in photos and videos and cover them in a way that cannot be undone. 100% in your browser — your files never leave your device."
+    />
+    <meta name="color-scheme" content="dark light" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='14' fill='%23111'/%3E%3Ccircle cx='16' cy='16' r='9' fill='%23ffd030'/%3E%3C/svg%3E" />
+  </head>
+  <body>
+    <header class="top">
+      <div class="brand">
+        <span class="logo" aria-hidden="true"></span>
+        <h1>buram</h1>
+        <span class="tag">face censor that can't be undone</span>
+      </div>
+      <p class="privacy" id="privacy">
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M12 1 3 5v6c0 5.5 3.8 10.7 9 12 5.2-1.3 9-6.5 9-12V5l-9-4Zm-1 15-4-4 1.4-1.4L11 13.2l4.6-4.6L17 10l-6 6Z"/></svg>
+        Runs 100% in your browser. Files are never uploaded.
+      </p>
+    </header>
+
+    <main>
+      <section id="drop" class="drop" tabindex="0" role="button" aria-label="Choose a photo or video, or drop it here">
+        <input id="file" type="file" accept="image/*,video/*" hidden />
+        <div class="drop-inner">
+          <div class="drop-icon" aria-hidden="true">⬆</div>
+          <p class="drop-title">Drop a photo or video here</p>
+          <p class="drop-sub">or <u>click to choose</u> · JPG PNG WebP · MP4 MOV WebM</p>
+        </div>
+      </section>
+
+      <section id="work" class="work" hidden>
+        <div class="stage-col">
+          <div id="status" class="status" role="status" aria-live="polite"></div>
+
+          <div id="progress" class="progress" hidden>
+            <div class="steps" id="steps">
+              <span data-step="prepare">Prepare</span>
+              <span data-step="scan">Find faces</span>
+              <span data-step="encode">Censor &amp; encode</span>
+            </div>
+            <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="bar">
+              <div class="bar-fill" id="barFill"></div>
+            </div>
+            <div class="stats">
+              <span id="pctText">0%</span>
+              <span id="frameText"></span>
+              <span id="rateText"></span>
+              <span id="etaText"></span>
+            </div>
+            <button id="cancel" class="btn ghost" type="button">Cancel</button>
+          </div>
+
+          <div id="imageView" class="view" hidden>
+            <div class="view-bar">
+              <div class="seg" role="tablist" aria-label="Image view">
+                <button id="tabCompare" role="tab" aria-selected="true" type="button">Before / after</button>
+                <button id="tabEdit" role="tab" aria-selected="false" type="button">Edit faces</button>
+              </div>
+              <span id="editHint" class="hint" hidden>Click a box to remove it · drag on the photo to add one</span>
+            </div>
+            <div class="compare" id="compare">
+              <img id="imgBefore" alt="Original photo" draggable="false" />
+              <img id="imgAfter" alt="Censored photo" draggable="false" />
+              <div class="handle" id="handle" aria-hidden="true"><span></span></div>
+              <svg id="overlay" class="overlay" hidden></svg>
+              <span class="corner l">Original</span><span class="corner r">Censored</span>
+            </div>
+            <label class="sr-only" for="slider">Compare original and censored</label>
+            <input id="slider" class="slider" type="range" min="0" max="100" value="50" />
+          </div>
+
+          <div id="videoView" class="view" hidden>
+            <video id="videoOut" controls playsinline></video>
+            <p class="note" id="videoNote"></p>
+          </div>
+
+          <div id="actions" class="actions" hidden>
+            <a id="download" class="btn primary" download>Download</a>
+            <button id="again" class="btn ghost" type="button">Start over</button>
+            <span id="saveNote" class="note"></span>
+          </div>
+        </div>
+
+        <aside class="panel" aria-label="Options">
+          <h2>How to cover faces</h2>
+          <fieldset class="modes" id="modes">
+            <legend class="sr-only">Censor mode</legend>
+          </fieldset>
+          <p class="mode-desc" id="modeDesc"></p>
+
+          <div class="row" id="colorRow" hidden>
+            <label for="color">Colour</label>
+            <input id="color" type="color" value="#000000" />
+          </div>
+
+          <div class="row">
+            <label for="shape">Shape</label>
+            <select id="shape">
+              <option value="ellipse">Ellipse (head)</option>
+              <option value="rect">Rectangle</option>
+            </select>
+          </div>
+
+          <div class="row col">
+            <label for="padding">Cover area <output id="paddingOut">+50%</output></label>
+            <input id="padding" type="range" min="20" max="120" value="50" />
+            <small>Hair, ears and jawline identify people too. Bigger is safer.</small>
+          </div>
+
+          <div class="row col" id="strengthRow">
+            <label for="strength">Strength <output id="strengthOut">60%</output></label>
+            <input id="strength" type="range" min="0" max="100" value="60" />
+          </div>
+
+          <div class="row col">
+            <label for="sens">Detection <output id="sensOut">Safe</output></label>
+            <input id="sens" type="range" min="0" max="2" step="1" value="1" />
+            <small>“Very safe” also covers a few non-faces, so fewer real faces slip through.</small>
+          </div>
+
+          <div class="row" id="speedRow" hidden>
+            <label for="speed">Video speed</label>
+            <select id="speed">
+              <option value="fast">Fast</option>
+              <option value="balanced" selected>Balanced</option>
+              <option value="thorough">Thorough (slower, finds more)</option>
+            </select>
+          </div>
+
+          <details class="insecure" id="insecureBox">
+            <summary>Advanced: classic blur / pixelate</summary>
+            <p class="warn">
+              ⚠ <strong>These can be reversed.</strong> Blur and pixelation keep information about the real face, and
+              AI can recover or re-identify people from them. Use only if you accept that.
+            </p>
+            <label class="check"><input type="checkbox" id="allowInsecure" /> I understand, enable insecure modes</label>
+          </details>
+
+          <button id="run" class="btn primary wide" type="button" hidden>Censor video</button>
+        </aside>
+      </section>
+
+      <section class="how" aria-labelledby="howh">
+        <h2 id="howh">Why not just blur?</h2>
+        <p>
+          Blur and pixelation are mathematical functions of the real face, so research models can undo or see through
+          them (<a href="https://arxiv.org/abs/2506.12344">Revelio, 95.9% re-identification</a>,
+          <a href="https://arxiv.org/abs/1609.00408">McPherson et al.</a>). buram paints pixels that are
+          <em>generated without ever reading the face</em> — a solid fill, secure random noise, a fake “blur”, or a
+          sticker — so there is nothing to recover. Output files are re-encoded from raw pixels and carry no EXIF, GPS or
+          embedded thumbnails.
+        </p>
+        <p class="small">
+          Face finding uses the PICO cascade (Markuš et al.), compiled from Rust to WebAssembly. It works best on
+          faces looking toward the camera; always check the result, and use <em>Edit faces</em> to add any it missed.
+          <span id="ver"></span>
+          · <a href="https://github.com/k1m0ch1/face-buram">source</a>
+        </p>
+      </section>
+    </main>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
