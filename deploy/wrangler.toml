@@ -1,0 +1,6 @@
+name = "face-buram"
+account_id = "112032d213d30ee5c87061e4923c60d3"
+compatibility_date = "2026-12-01"
+routes = [{ pattern = "buram.yggdrasil.id", custom_domain = true }]
+[assets]
+directory = "../web/dist"
