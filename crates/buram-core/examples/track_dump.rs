@@ -29,6 +29,8 @@ fn main() {
                 "big_frac" => cfg.big_frac = f,
                 "vel_min" => cfg.vel_min = f,
                 "vel_cap" => cfg.vel_cap = f,
+                "weak_grow_cap" => cfg.weak_grow_cap = f,
+                "grow_max_frac" => cfg.grow_max_frac = f,
                 "loose_hits" => cfg.loose_hits = f as u32,
                 "scene_min_frames" => cfg.scene_min_frames = f as u32,
                 "max_gap" => cfg.max_gap = f as u32,

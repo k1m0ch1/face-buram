@@ -76,6 +76,11 @@ pub struct TrackerConfig {
     pub vel_min: f32,
     pub vel_cap: f32,
     pub vel_span: usize,
+    /// Growth cap for tracks that never had a strong hit (they are the likeliest false positives,
+    /// so their held boxes must not balloon).
+    pub weak_grow_cap: f32,
+    /// Grown boxes never get wider than this fraction of `frame_min_dim` (unless already wider).
+    pub grow_max_frac: f32,
 }
 
 impl Default for TrackerConfig {
@@ -108,6 +113,8 @@ impl Default for TrackerConfig {
             vel_min: 0.0,
             vel_cap: 0.5,
             vel_span: 5,
+            weak_grow_cap: 1e9,
+            grow_max_frac: 0.0,
         }
     }
 }
@@ -131,6 +138,8 @@ impl TrackerConfig {
             scene_big_frac: 0.28,
             grow_rate: 0.25,
             grow_cap: 1.5,
+            weak_grow_cap: 1.5,
+            grow_max_frac: 0.0,
             vel_min: 0.15,
             ..Self::default()
         }
@@ -551,6 +560,18 @@ impl Tracker {
                 continue;
             }
             let (s0, s1) = self.scene_bounds(t.scene, n);
+            let has_strong = t
+                .obs
+                .iter()
+                .any(|(_, b)| b.agree >= cfg.strong_agree && b.score >= cfg.strong_multi_score);
+            let mut wcfg;
+            let cfg = if has_strong {
+                cfg
+            } else {
+                wcfg = cfg.clone();
+                wcfg.grow_cap = wcfg.grow_cap.min(cfg.weak_grow_cap);
+                &wcfg
+            };
             // before
             let (f0, _) = obs[0];
             for f in f0.saturating_sub(cfg.hold_before).max(s0)..f0 {
@@ -635,7 +656,12 @@ fn hold_box(obs: &[(u32, FaceBox)], i: usize, k: f32, fwd: bool, cfg: &TrackerCo
 
 /// Grow a held/interpolated box `k` frames away from a real detection (see `grow_rate`).
 fn grow(b: &FaceBox, k: f32, cfg: &TrackerConfig) -> FaceBox {
-    let g = (cfg.grow_rate * k).min(cfg.grow_cap);
+    let mut g = (cfg.grow_rate * k).min(cfg.grow_cap);
+    if cfg.grow_max_frac > 0.0 && cfg.frame_min_dim > 0.0 {
+        // never inflate a box past a plausible head size (relative to the frame)
+        let lim = (cfg.grow_max_frac * cfg.frame_min_dim).max(b.w);
+        g = g.min(lim / b.w.max(1e-3) - 1.0);
+    }
     if g <= 0.0 {
         return *b;
     }
