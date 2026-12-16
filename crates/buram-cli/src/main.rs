@@ -77,7 +77,7 @@ pub struct Args {
     /// Video: constant rate factor (lower = better quality)
     #[arg(long, default_value_t = 20)]
     crf: u32,
-    /// Detection threads (default: all cores)
+    /// Detection threads (default: min(cores, 4); more is not faster and costs RAM)
     #[arg(short = 'j', long)]
     threads: Option<usize>,
     /// Video: write the detected face tracks (editable keyframes) to this JSON file
@@ -281,11 +281,14 @@ impl Args {
         self.crf
     }
     pub fn threads(&self) -> usize {
+        // The accurate detector is memory-bandwidth bound: more than 4 threads is slower and
+        // costs ~50 MB RSS each, so the default is capped. `-j` overrides.
         self.threads
             .unwrap_or_else(|| {
                 std::thread::available_parallelism()
                     .map(|n| n.get())
                     .unwrap_or(1)
+                    .min(4)
             })
             .max(1)
     }

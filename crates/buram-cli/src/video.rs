@@ -159,7 +159,7 @@ fn scan(args: &Args, setup: &Setup, info: &Info) -> Result<(usize, Vec<PlanTrack
     let mut tracker = Tracker::new(tracker_config(args, setup, info, stride as u32));
     let mut cuts = SceneCutDetector::default();
     // Batch buffers are reused for the whole video.
-    let batch_len = threads * 2;
+    let batch_len = threads;
     let mut bufs: Vec<Vec<u8>> = (0..batch_len).map(|_| vec![0u8; fsize]).collect();
     let mut skip = vec![0u8; fsize]; // frames between detection strides are decoded and dropped
     let pb = bar(info.frames, "scan", args.quiet());

@@ -33,6 +33,9 @@ pub struct YuNetParams {
     pub nms_iou: f32,
     /// Smallest face side in source pixels.
     pub min_face: f32,
+    /// Run the net in horizontal bands of at most this many (scaled) rows to bound scratch memory.
+    /// 0 = whole frame at once.
+    pub max_tile_rows: u32,
 }
 
 impl Default for YuNetParams {
@@ -42,6 +45,7 @@ impl Default for YuNetParams {
             score: 0.5,
             nms_iou: 0.3,
             min_face: 16.0,
+            max_tile_rows: 0,
         }
     }
 }
@@ -127,76 +131,106 @@ impl YuNet {
         }
         let (nw, nh, scale) = self.net_size(w, h);
         let (nwu, nhu) = (nw as usize, nh as usize);
-        // area-average resample straight into planar BGR; padding stays 0
-        self.input.clear();
-        self.input.resize(3 * nwu * nhu, 0.0);
         let dw = ((w as f32 * scale).round() as usize).clamp(1, nwu);
         let dh = ((h as f32 * scale).round() as usize).clamp(1, nhu);
         let (wu, hu) = (w as usize, h as usize);
-        for dy in 0..dh {
-            let y0 = dy * hu / dh;
-            let y1 = ((dy + 1) * hu / dh).max(y0 + 1).min(hu);
-            for dx in 0..dw {
-                let x0 = dx * wu / dw;
-                let x1 = ((dx + 1) * wu / dw).max(x0 + 1).min(wu);
-                let mut sum = [0u32; 3];
-                for y in y0..y1 {
-                    for x in x0..x1 {
-                        let p = (y * wu + x) * 4;
-                        sum[0] += rgba[p] as u32;
-                        sum[1] += rgba[p + 1] as u32;
-                        sum[2] += rgba[p + 2] as u32;
+        // Tall inputs run in overlapping horizontal bands so the scratch memory stays bounded.
+        let tile = if self.params.max_tile_rows == 0 {
+            nhu
+        } else {
+            (self.params.max_tile_rows as usize).max(256).div_ceil(32) * 32
+        };
+        let overlap = 96usize;
+        let mut cands: Vec<FaceBox> = Vec::new();
+        let mut y0n = 0usize; // band start, net rows (multiple of 32)
+        loop {
+            let bh = tile.min(nhu - y0n); // band height (multiple of 32 since nhu and y0n are)
+                                          // area-average resample straight into planar BGR; padding stays 0
+            self.input.clear();
+            self.input.resize(3 * nwu * bh, 0.0);
+            for ry in 0..bh {
+                let dy = y0n + ry;
+                if dy >= dh {
+                    break;
+                }
+                let y0 = dy * hu / dh;
+                let y1 = ((dy + 1) * hu / dh).max(y0 + 1).min(hu);
+                for dx in 0..dw {
+                    let x0 = dx * wu / dw;
+                    let x1 = ((dx + 1) * wu / dw).max(x0 + 1).min(wu);
+                    let mut sum = [0u32; 3];
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            let p = (y * wu + x) * 4;
+                            sum[0] += rgba[p] as u32;
+                            sum[1] += rgba[p + 1] as u32;
+                            sum[2] += rgba[p + 2] as u32;
+                        }
+                    }
+                    let cnt = ((y1 - y0) * (x1 - x0)) as f32;
+                    let o = ry * nwu + dx;
+                    self.input[o] = sum[2] as f32 / cnt; // B
+                    self.input[nwu * bh + o] = sum[1] as f32 / cnt; // G
+                    self.input[2 * nwu * bh + o] = sum[0] as f32 / cnt; // R
+                }
+            }
+            let out = self.runner.run(&self.model, [1, 3, bh, nwu], &self.input)?;
+            for s in STRIDES {
+                let cols = nwu / s;
+                let (cls, obj, bb) = (
+                    out.get(&format!("cls_{s}")),
+                    out.get(&format!("obj_{s}")),
+                    out.get(&format!("bbox_{s}")),
+                );
+                let (Some(cls), Some(obj), Some(bb)) = (cls, obj, bb) else {
+                    return Err(OnnxError("missing detector outputs".into()));
+                };
+                let n = cls.1.len();
+                if obj.1.len() != n || bb.1.len() != n * 4 {
+                    return Err(OnnxError("unexpected output sizes".into()));
+                }
+                for i in 0..n {
+                    let score = (cls.1[i].clamp(0.0, 1.0) * obj.1[i].clamp(0.0, 1.0)).sqrt();
+                    if score < self.params.score {
+                        continue;
+                    }
+                    let (r, c) = (i / cols, i % cols);
+                    let b = &bb.1[i * 4..i * 4 + 4];
+                    let sf = s as f32;
+                    let (cx, cy) = ((c as f32 + b[0]) * sf, (r as f32 + b[1]) * sf + y0n as f32);
+                    let (bw, bh_) = (b[2].exp() * sf, b[3].exp() * sf);
+                    // in a band, keep a detection only if its centre is not in the overlap
+                    // zone shared with a neighbouring band (that band sees it better)
+                    if tile < nhu {
+                        let top_cut = if y0n > 0 { y0n + overlap / 2 } else { 0 };
+                        let bot_cut = if y0n + bh < nhu {
+                            y0n + bh - overlap / 2
+                        } else {
+                            nhu
+                        };
+                        if (cy as usize) < top_cut || (cy as usize) >= bot_cut {
+                            continue;
+                        }
+                    }
+                    let inv = 1.0 / scale;
+                    let fb = FaceBox::new(
+                        (cx - bw * 0.5) * inv,
+                        (cy - bh_ * 0.5) * inv,
+                        bw * inv,
+                        bh_ * inv,
+                        score * 100.0, // scale to the PICO-ish score range used by the tracker
+                    );
+                    if fb.w >= self.params.min_face && fb.h >= self.params.min_face {
+                        cands.push(fb);
                     }
                 }
-                let cnt = ((y1 - y0) * (x1 - x0)) as f32;
-                let o = dy * nwu + dx;
-                self.input[o] = sum[2] as f32 / cnt; // B
-                self.input[nwu * nhu + o] = sum[1] as f32 / cnt; // G
-                self.input[2 * nwu * nhu + o] = sum[0] as f32 / cnt; // R
             }
+            self.runner.recycle(out);
+            if y0n + bh >= nhu {
+                break;
+            }
+            y0n += bh - overlap.div_ceil(32) * 32; // next band overlaps by >= `overlap` rows
         }
-        let out = self
-            .runner
-            .run(&self.model, [1, 3, nhu, nwu], &self.input)?;
-        let mut cands: Vec<FaceBox> = Vec::new();
-        for s in STRIDES {
-            let cols = nwu / s;
-            let (cls, obj, bb) = (
-                out.get(&format!("cls_{s}")),
-                out.get(&format!("obj_{s}")),
-                out.get(&format!("bbox_{s}")),
-            );
-            let (Some(cls), Some(obj), Some(bb)) = (cls, obj, bb) else {
-                return Err(OnnxError("missing detector outputs".into()));
-            };
-            let n = cls.1.len();
-            if obj.1.len() != n || bb.1.len() != n * 4 {
-                return Err(OnnxError("unexpected output sizes".into()));
-            }
-            for i in 0..n {
-                let score = (cls.1[i].clamp(0.0, 1.0) * obj.1[i].clamp(0.0, 1.0)).sqrt();
-                if score < self.params.score {
-                    continue;
-                }
-                let (r, c) = (i / cols, i % cols);
-                let b = &bb.1[i * 4..i * 4 + 4];
-                let sf = s as f32;
-                let (cx, cy) = ((c as f32 + b[0]) * sf, (r as f32 + b[1]) * sf);
-                let (bw, bh) = (b[2].exp() * sf, b[3].exp() * sf);
-                let inv = 1.0 / scale;
-                let fb = FaceBox::new(
-                    (cx - bw * 0.5) * inv,
-                    (cy - bh * 0.5) * inv,
-                    bw * inv,
-                    bh * inv,
-                    score * 100.0, // scale to the PICO-ish score range used by the tracker
-                );
-                if fb.w >= self.params.min_face && fb.h >= self.params.min_face {
-                    cands.push(fb);
-                }
-            }
-        }
-        self.runner.recycle(out);
         Ok(nms(cands, self.params.nms_iou))
     }
 }
@@ -224,6 +258,7 @@ impl MultiYuNet {
         let mut net = YuNet::load(onnx)?;
         net.params.score = MULTI_FLOOR / 100.0;
         net.params.min_face = 12.0;
+        net.params.max_tile_rows = 256;
         Ok(Self {
             net,
             scales: DEFAULT_SCALES.to_vec(),

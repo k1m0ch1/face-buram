@@ -76,7 +76,7 @@ buram photo.jpg -m blur --allow-insecure     # reversible! prints a warning
 | `-j N` | detection threads |
 | `-y`, `-q` | overwrite, quiet |
 
-Video is processed as **two streaming ffmpeg pipes** (scan → tracker plan, then decode → censor → encode), so RAM does not depend on length: on the 886×1920, 60 s HEVC test clip `buram` itself peaks at ~15 MB RSS (plus ffmpeg's own) and takes ~53 s.
+Video is processed as **two streaming ffmpeg pipes** (scan → tracker plan, then decode → censor → encode), so RAM does not depend on length. The default `accurate` detector runs YuNet at three scales (the 1920-px scale in 256-row bands to bound scratch memory) on up to 4 threads: on the 886×1920, 60 s HEVC test clip `buram` itself peaks at ~120 MB RSS for a 10 s cut (about 40 s per 10 s of video; ~4 min for 60 s on a 12-core desktop). `--detector pico` needs ~15 MB and is ~5× faster but misses most non-frontal faces.
 
 ## Web app
 
