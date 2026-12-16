@@ -209,6 +209,41 @@ function nearestIndex(ts: Float64Array | number[], n: number, t: number): number
   return lo;
 }
 
+const FRIENDLY_CODEC: Record<string, string> = {
+  hevc: "HEVC / H.265 (iPhone and Android “High Efficiency” video)",
+  prores: "Apple ProRes",
+  av1: "AV1",
+};
+
+/** Check right after the file is picked whether this browser can decode it. */
+async function probeVideo(id: number, file: File) {
+  try {
+    using input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
+    const track = await input.getPrimaryVideoTrack();
+    if (!track) {
+      post({ type: "probed", id, ok: false, codec: null, w: 0, h: 0, duration: 0, message: "This file has no video in it." });
+      return;
+    }
+    const ok = await track.canDecode();
+    const duration = (await input.getDurationFromMetadata()) ?? 0;
+    const name = track.codec ? (FRIENDLY_CODEC[track.codec] ?? track.codec.toUpperCase()) : "an unknown format";
+    post({
+      type: "probed",
+      id,
+      ok,
+      codec: track.codec ?? null,
+      w: track.displayWidth,
+      h: track.displayHeight,
+      duration,
+      message: ok
+        ? undefined
+        : `This video is in a format your browser can't open (${name}). Try Chrome or Edge on a computer, or set your phone camera to “Most compatible” and film again.`,
+    });
+  } catch {
+    post({ type: "probed", id, ok: false, codec: null, w: 0, h: 0, duration: 0, message: "This file doesn't look like a video this browser can read." });
+  }
+}
+
 async function processVideo(id: number, file: File, o: Opts) {
   const check = () => {
     if (canceled.has(id)) throw new Canceled();
@@ -221,7 +256,7 @@ async function processVideo(id: number, file: File, o: Opts) {
   if (!track) throw new Error("No video track found in this file.");
   if (!(await track.canDecode())) {
     throw new Error(
-      `Your browser cannot decode this video (${track.codec ?? "unknown codec"}). Try Chrome/Edge, or use the CLI which uses ffmpeg.`,
+      `This video is in a format your browser can't open (${track.codec ?? "unknown"}). Try Chrome or Edge on a computer, or set your phone camera to “Most compatible”.`,
     );
   }
   const W = track.displayWidth;
@@ -464,7 +499,8 @@ self.onmessage = async (ev: MessageEvent<ToWorker>) => {
     return;
   }
   try {
-    if (m.type === "detect-image") await detectImage(m.id, m.file, m.opts);
+    if (m.type === "probe") await probeVideo(m.id, m.file);
+    else if (m.type === "detect-image") await detectImage(m.id, m.file, m.opts);
     else if (m.type === "censor-image") await censorImage(m.id, m.file, m.opts, m.boxes, m.outType);
     else if (m.type === "video") {
       await cleanupOpfs();

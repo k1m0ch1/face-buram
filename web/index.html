@@ -75,6 +75,12 @@
             <input id="slider" class="slider" type="range" min="0" max="100" value="50" />
           </div>
 
+          <div id="srcView" class="view" hidden>
+            <video id="videoSrc" controls playsinline muted preload="metadata"></video>
+            <p class="note" id="srcNote"></p>
+          </div>
+          <div class="run-row"><button id="run" class="btn primary" type="button" hidden>Censor video</button></div>
+
           <div id="videoView" class="view" hidden>
             <video id="videoOut" controls playsinline></video>
             <p class="note" id="videoNote"></p>
@@ -151,7 +157,6 @@
             <label class="check"><input type="checkbox" id="allowInsecure" /> I understand, enable insecure modes</label>
           </details>
 
-          <button id="run" class="btn primary wide" type="button" hidden>Censor video</button>
         </aside>
       </section>
 

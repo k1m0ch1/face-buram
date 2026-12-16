@@ -23,6 +23,8 @@ let imgSize = { w: 0, h: 0 };
 let boxes: number[] = []; // detection boxes, flat [x,y,w,h,score]…
 let manual = new Set<number>(); // indexes (into boxes/5) added by user
 let beforeUrl = "";
+let srcVideoUrl = "";
+let pickedAt = 0;
 let afterUrl = "";
 let videoUrl = "";
 let activeId = 0;
@@ -228,8 +230,9 @@ function onProgress(p: Progress) {
   if (smooth > 0) {
     $("rateText").textContent = `${smooth.toFixed(1)} fps`;
     const left = Math.max(0, p.total - p.done) / smooth;
-    // Rough whole-job ETA: during scan, assume the encode phase takes ~2× scan time per frame.
-    const eta = p.phase === "scan" ? left + (p.total / smooth) * 2 : left;
+    // Whole-job ETA. Encoding is much quicker than the face search (it runs on the GPU/encoder);
+    // use ~0.35× of the scan time as the prior and the measured speed once encoding starts.
+    const eta = p.phase === "scan" ? left + (p.total / smooth) * 0.35 : left;
     $("etaText").textContent = `~${fmtTime(eta)} left`;
   }
   setStatus(
@@ -271,6 +274,7 @@ window.addEventListener("paste", (e) => {
 
 /** After an error / cancel: always give the user a way to pick another file. */
 function showRecover() {
+  if (kind === "video" && file && srcVideoUrl) $("srcView").hidden = false;
   $("actions").hidden = false;
   $("download").hidden = true;
   $("saveNote").textContent = "";
@@ -283,6 +287,7 @@ function resetView() {
   $("videoView").hidden = true;
   $("actions").hidden = true;
   $("run").hidden = true;
+  $("srcView").hidden = true;
   showProgress(false);
   setStatus("");
   $("saveNote").textContent = "";
@@ -310,6 +315,7 @@ function loadFile(f: File) {
     return;
   }
   file = f;
+  pickedAt = performance.now();
   kind = isVideo ? "video" : "image";
   drop.hidden = true;
   $("work").hidden = false;
@@ -319,9 +325,17 @@ function loadFile(f: File) {
     beforeUrl = URL.createObjectURL(f);
     startImage();
   } else {
-    $("run").hidden = false;
+    revoke(srcVideoUrl);
+    srcVideoUrl = URL.createObjectURL(f);
+    $<HTMLVideoElement>("videoSrc").src = srcVideoUrl;
+    $("srcView").hidden = false;
+    $("srcNote").textContent = `${f.name} · ${fmtBytes(f.size)}`;
+    $("run").hidden = true;
     $("run").textContent = "Censor video";
-    setStatus(`${f.name} · ${fmtBytes(f.size)} — pick options, then press “Censor video”.`);
+    setStatus("Checking that your browser can open this video…");
+    const id = ++reqId;
+    activeId = id;
+    send({ type: "probe", id, file: f });
   }
 }
 
@@ -485,6 +499,8 @@ $("run").addEventListener("click", () => {
   const id = ++reqId;
   activeId = id;
   $("run").hidden = true;
+  $("srcView").hidden = true;
+  $<HTMLVideoElement>("videoSrc").pause();
   $("videoView").hidden = true;
   $("actions").hidden = true;
   $("steps").hidden = false;
@@ -528,6 +544,19 @@ worker.onmessage = (ev: MessageEvent<FromWorker>) => {
     case "progress":
       onProgress(m.p);
       break;
+    case "probed": {
+      activeId = 0;
+      if (!m.ok) {
+        $("run").hidden = true;
+        setStatus(m.message ?? "This video can't be opened here.", "err");
+        showRecover();
+        break;
+      }
+      $("run").hidden = false;
+      $("srcNote").textContent = `${file?.name ?? ""} · ${fmtBytes(file?.size ?? 0)} · ${m.w}×${m.h} · ${fmtTime(m.duration)}`;
+      setStatus("Pick how to cover faces, then press “Censor video”.");
+      break;
+    }
     case "detect-done": {
       boxes = m.boxes;
       manual = new Set();
@@ -557,10 +586,12 @@ worker.onmessage = (ev: MessageEvent<FromWorker>) => {
       dl.href = afterUrl;
       dl.download = downloadName(m.blob.type === "image/jpeg" ? "jpg" : m.blob.type === "image/webp" ? "webp" : "png");
       $("actions").hidden = false;
-      $("saveNote").textContent = `${fmtBytes(m.blob.size)} · metadata removed · processed locally in ${(m.ms / 1000).toFixed(1)}s`;
+      $("saveNote").textContent = `${fmtBytes(m.blob.size)} · metadata removed · processed locally in ${((performance.now() - pickedAt) / 1000).toFixed(1)}s`;
       setStatus(
-        n === 0 ? "No faces covered. Check the photo, then add boxes by hand if needed." : `Done — ${n} face${n > 1 ? "s" : ""} covered. Always give the result a quick look.`,
-        n === 0 ? "" : "ok",
+        n === 0
+          ? "No faces were found. Check the photo carefully, then add boxes by hand under “Edit faces”."
+          : `${n} area${n > 1 ? "s" : ""} covered — check for missed faces (use “Edit faces” to add any).`,
+        "",
       );
       break;
     }
@@ -584,8 +615,8 @@ worker.onmessage = (ev: MessageEvent<FromWorker>) => {
       $("videoNote").textContent =
         `${m.boxCount} cover boxes across ${m.frames} frames. ` +
         (m.hasAudio ? "Audio kept. " : "") +
-        "Scrub through it before sharing — faces turned away from the camera can be missed.";
-      setStatus("Done — preview below.", "ok");
+        "No face finder is perfect: watch the result from start to end before sharing — faces turned away, tiny or blurred can slip through.";
+      setStatus("Finished — now check the whole video before you share it.", "");
       break;
     }
     case "canceled":

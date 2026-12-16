@@ -627,3 +627,32 @@ dialog h2 {
   outline-offset: 3px;
   border-radius: 8px;
 }
+
+#videoSrc,
+#videoOut {
+  width: 100%;
+  max-height: 62vh;
+  background: #000;
+  border-radius: var(--r);
+}
+.run-row {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+}
+@media (max-width: 880px) {
+  .run-row {
+    position: sticky;
+    bottom: 0;
+    padding: 10px 0;
+    background: var(--bg);
+    z-index: 5;
+  }
+  .run-row .btn {
+    width: 100%;
+  }
+}
+.compare,
+.compare img {
+  max-height: 62vh;
+}

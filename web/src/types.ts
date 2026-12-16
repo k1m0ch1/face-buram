@@ -25,6 +25,7 @@ export type ToWorker =
   | { type: "detect-image"; id: number; file: File; opts: Opts }
   | { type: "censor-image"; id: number; file: File; opts: Opts; boxes: number[]; outType: string }
   | { type: "video"; id: number; file: File; opts: Opts }
+  | { type: "probe"; id: number; file: File }
   | { type: "cancel"; id: number }
   | { type: "cleanup" };
 
@@ -56,5 +57,6 @@ export type FromWorker =
       onDisk: boolean;
       codec: string;
     }
+  | { type: "probed"; id: number; ok: boolean; codec: string | null; w: number; h: number; duration: number; message?: string }
   | { type: "canceled"; id: number }
   | { type: "error"; id: number; message: string };
