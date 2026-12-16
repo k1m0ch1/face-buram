@@ -1,7 +1,7 @@
 /// <reference lib="webworker" />
 // All heavy work (decode, detect, censor, encode) runs here, off the UI thread.
 // Detection + censoring logic is the Rust `buram-core` compiled to wasm; this file is glue.
-import init, { Engine, VideoTracker, version } from "./wasm/buram.js";
+import init, { CutDetector, Engine, VideoTracker, version } from "./wasm/buram.js";
 import type { InitOutput } from "./wasm/buram.js";
 import {
   ALL_FORMATS,
@@ -19,14 +19,13 @@ import {
   canEncodeVideo,
 } from "mediabunny";
 import type { FromWorker, Opts, Progress, ToWorker } from "./types";
+import type { DetIn, DetOut } from "./detect-worker";
 
 const post = (m: FromWorker, transfer: Transferable[] = []) =>
   (self as unknown as DedicatedWorkerGlobalScope).postMessage(m, transfer);
 
 let wasm: InitOutput;
 const canceled = new Set<number>();
-// Optional accurate model bytes (kept so a fresh Engine can be built per job).
-let yunetBytes: Uint8Array | null = null;
 
 class Canceled extends Error {}
 
@@ -35,13 +34,17 @@ const ready = (async () => {
   post({ type: "ready", version: version(), wasmKB: Math.round(wasm.memory.buffer.byteLength / 1024) });
 })();
 
-function newEngine(o: Opts, maxSide: number): Engine {
+// Sensitivity → how strict the accurate detector is on still images (0 normal, 1 safe, 2 very safe).
+function stillLevel(minScore: number): number {
+  return minScore >= 12 ? 0 : minScore >= 8 ? 1 : 2;
+}
+
+function newEngine(o: Opts, maxSide: number, scales?: number[]): Engine {
   // Seed comes from the OS CSPRNG via WebCrypto, never from image data.
   const eng = new Engine(crypto.getRandomValues(new Uint8Array(32)));
-  if (o.detector === "yunet" && yunetBytes) {
-    eng.load_yunet(yunetBytes);
-    eng.use_accurate(true);
-  }
+  eng.use_accurate(o.detector === "accurate");
+  if (scales) eng.set_scales(new Uint32Array(scales));
+  eng.set_still_level(stillLevel(o.minScore));
   eng.set_detect(o.minFace, o.minScore, maxSide);
   eng.set_options(o.mode, o.color[0], o.color[1], o.color[2], o.ellipse, o.padding, o.strength, o.allowInsecure);
   return eng;
@@ -81,7 +84,7 @@ async function detectImage(id: number, file: File, o: Opts) {
   const { ctx, w, h } = await decodeImage(file);
   const img = ctx.getImageData(0, 0, w, h);
   // Stills: scan at up to 1600 px on the long side (accuracy over speed; video uses far less).
-  const eng = newEngine(o, o.detector === "yunet" ? 960 : 1600);
+  const eng = newEngine(o, 1600);
   try {
     const boxes = Array.from(eng.detect(new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.byteLength), w, h));
     post({ type: "detect-done", id, boxes, w, h, ms: performance.now() - t0 });
@@ -109,11 +112,73 @@ async function censorImage(id: number, file: File, o: Opts, boxes: number[], out
 
 // ───────────────────────────── video ─────────────────────────────
 
+// Accurate detector: how often it runs (the tracker bridges the frames in between) and at which
+// scales (longest side, px). Thorough runs every frame at all three scales, like the CLI default.
 const SPEED = {
-  fast: { stride: 3, side: 384 },
-  balanced: { stride: 2, side: 512 },
-  thorough: { stride: 1, side: 640 },
+  fast: { stride: 3, side: 384, scales: [480, 960] },
+  balanced: { stride: 2, side: 512, scales: [480, 960, 1920] },
+  thorough: { stride: 1, side: 640, scales: [480, 960, 1920] },
 } as const;
+
+/** Pool of detection workers (accurate detector); the main worker keeps decoding while they run. */
+class DetPool {
+  private workers: Worker[] = [];
+  private idle: Worker[] = [];
+  private waiters: ((w: Worker) => void)[] = [];
+  private pending = new Map<number, (b: Float32Array) => void>();
+  private seq = 0;
+  size = 0;
+
+  static async create(n: number, scales: number[]): Promise<DetPool> {
+    const p = new DetPool();
+    p.size = n;
+    await Promise.all(
+      Array.from({ length: n }, () => {
+        const w = new Worker(new URL("./detect-worker.ts", import.meta.url), { type: "module" });
+        p.workers.push(w);
+        return new Promise<void>((resolve, reject) => {
+          w.onerror = (e) => reject(new Error(`detector worker failed: ${e.message}`));
+          w.onmessage = (ev: MessageEvent<DetOut>) => {
+            if (ev.data.type === "ready") {
+              w.onmessage = (e2: MessageEvent<DetOut>) => p.onMsg(w, e2.data);
+              p.idle.push(w);
+              resolve();
+            }
+          };
+          w.postMessage({ type: "init", scales } satisfies DetIn);
+        });
+      }),
+    );
+    return p;
+  }
+
+  private onMsg(w: Worker, m: DetOut) {
+    if (m.type !== "boxes") return;
+    this.pending.get(m.seq)?.(m.boxes);
+    this.pending.delete(m.seq);
+    const next = this.waiters.shift();
+    if (next) next(w);
+    else this.idle.push(w);
+  }
+
+  acquire(): Promise<Worker> {
+    const w = this.idle.pop();
+    return w ? Promise.resolve(w) : new Promise((r) => this.waiters.push(r));
+  }
+
+  run(w: Worker, buf: ArrayBuffer, dw: number, dh: number, srcW: number, srcH: number, full: boolean): Promise<Float32Array> {
+    const seq = ++this.seq;
+    return new Promise((resolve) => {
+      this.pending.set(seq, resolve);
+      w.postMessage({ type: "detect", seq, buf, w: dw, h: dh, srcW, srcH, full } satisfies DetIn, [buf]);
+    });
+  }
+
+  close() {
+    for (const w of this.workers) w.terminate();
+    this.workers = [];
+  }
+}
 
 async function opfsDir(): Promise<FileSystemDirectoryHandle | null> {
   try {
@@ -168,45 +233,75 @@ async function processVideo(id: number, file: File, o: Opts) {
   const total = Math.max(1, Math.round(duration * fps));
   const sp = SPEED[o.speed];
 
-  // ── pass 1: scan (small frames, one at a time, decoder back-pressure via the async iterator)
-  const eng = newEngine(o, o.detector === "yunet" ? Math.min(sp.side, 480) : sp.side);
+  // ── pass 1: scan (frames decoded one at a time; accurate detection runs in a worker pool)
+  const accurate = o.detector === "accurate";
+  const eng = newEngine(o, sp.side, [...sp.scales]);
   let plan: import("./wasm/buram.js").FramePlan | null = null;
   const stamps: number[] = [];
+  let pool: DetPool | null = null;
   try {
     const [dw, dh] = eng.detect_size(W, H);
-    const tracker = new VideoTracker(fps, Math.round(fps * 0.4), sp.stride);
+    const stride = sp.stride;
+    const tracker = accurate ? VideoTracker.accurate(fps, stride, Math.min(W, H)) : new VideoTracker(fps, Math.round(fps * 0.4), stride);
+    const cuts = new CutDetector();
+    if (accurate) {
+      const n = Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 4) - 1));
+      pool = await DetPool.create(n, [...sp.scales]);
+    }
     const sink = new CanvasSink(track, { width: dw, height: dh, fit: "fill", poolSize: 2 });
     let idx = 0;
+    let done = 0;
     let faces = 0;
     let lastPost = 0;
-    const empty: Float32Array = new Float32Array(0);
+    const empty = new Float32Array(0);
+    const inflight: { cut: boolean; p: Promise<Float32Array> | null }[] = [];
+    const drain = async (limit: number) => {
+      while (inflight.length > limit) {
+        const it = inflight.shift()!;
+        const boxes = it.p ? await it.p : empty;
+        if (it.cut) tracker.mark_cut();
+        faces = Math.max(faces, tracker.push(boxes).length / 5);
+        done++;
+        const now = performance.now();
+        if (now - lastPost > 100) {
+          lastPost = now;
+          prog({ phase: "scan", done, total: Math.max(total, idx), faces });
+        }
+      }
+    };
     for await (const wc of sink.canvases()) {
       check();
       stamps.push(wc.timestamp);
-      let boxes: Float32Array = empty;
-      if (idx % sp.stride === 0) {
-        const c = wc.canvas as OffscreenCanvas;
-        const ctx = c.getContext("2d", { willReadFrequently: true })!;
-        const img = ctx.getImageData(0, 0, dw, dh);
-        writeFrame(eng, img.data, dw, dh);
-        boxes = eng.detect_scaled(W, H);
+      const c = wc.canvas as OffscreenCanvas;
+      const ctx = c.getContext("2d", { willReadFrequently: true })!;
+      const img = ctx.getImageData(0, 0, dw, dh);
+      writeFrame(eng, img.data, dw, dh);
+      const cut = cuts.push_engine_frame(eng);
+      let p: Promise<Float32Array> | null = null;
+      if (idx % stride === 0) {
+        if (pool) {
+          const w = await pool.acquire();
+          check();
+          p = pool.run(w, img.data.buffer as ArrayBuffer, dw, dh, W, H, true);
+        } else {
+          p = Promise.resolve(eng.detect_scaled(W, H, true));
+        }
       }
-      const causal = tracker.push(boxes);
-      faces = Math.max(faces, causal.length / 5);
+      inflight.push({ cut, p });
       idx++;
-      const now = performance.now();
-      if (now - lastPost > 100) {
-        lastPost = now;
-        prog({ phase: "scan", done: idx, total: Math.max(total, idx), faces });
-      }
+      await drain(pool ? pool.size * 2 : 0);
     }
+    await drain(0);
     prog({ phase: "scan", done: idx, total: idx, faces });
     plan = tracker.finish();
     tracker.free();
+    cuts.free();
     if (stamps.length === 0) throw new Error("The video has no decodable frames.");
   } catch (e) {
     eng.free();
     throw e;
+  } finally {
+    pool?.close();
   }
 
   // ── pass 2: decode → censor in wasm → encode (audio copied when the container allows)
@@ -369,19 +464,6 @@ self.onmessage = async (ev: MessageEvent<ToWorker>) => {
     return;
   }
   try {
-    if (m.type === "load-model") {
-      try {
-        const probe = new Engine(crypto.getRandomValues(new Uint8Array(32)));
-        probe.load_yunet(new Uint8Array(m.bytes)); // validates it really is YuNet
-        probe.free();
-        yunetBytes = new Uint8Array(m.bytes);
-        post({ type: "model-loaded", id: m.id, ok: true });
-      } catch (e) {
-        yunetBytes = null;
-        post({ type: "model-loaded", id: m.id, ok: false, message: e instanceof Error ? e.message : String(e) });
-      }
-      return;
-    }
     if (m.type === "detect-image") await detectImage(m.id, m.file, m.opts);
     else if (m.type === "censor-image") await censorImage(m.id, m.file, m.opts, m.boxes, m.outType);
     else if (m.type === "video") {

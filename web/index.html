@@ -121,10 +121,10 @@
           <div class="row col">
             <label for="detector">Face finder</label>
             <select id="detector">
-              <option value="pico">Standard (built in)</option>
-              <option value="yunet">Accurate (230 KB)</option>
+              <option value="accurate" selected>Accurate (recommended)</option>
+              <option value="pico">Fast (front faces only)</option>
             </select>
-            <small id="detectorNote">Standard works best on faces looking at the camera. Accurate finds more (one-time 230 KB download, asks first).</small>
+            <small id="detectorNote">Finds faces turned sideways, small or blurry. Runs on your device.</small>
           </div>
 
           <div class="row col">
@@ -166,31 +166,14 @@
           embedded thumbnails.
         </p>
         <p class="small">
-          Face finding uses the PICO cascade (Markuš et al.), compiled from Rust to WebAssembly. It works best on
-          faces looking toward the camera; always check the result, and use <em>Edit faces</em> to add any it missed.
+          Face finding uses YuNet (libfacedetection, MIT) at several scales, with PICO (Markuš et al.) as a fast
+          fallback, all compiled from Rust to WebAssembly. No face finder is perfect: always check the result, and use
+          <em>Edit faces</em> to add any it missed.
           <span id="ver"></span>
           · <a href="https://github.com/k1m0ch1/face-buram">source</a>
         </p>
       </section>
     </main>
-
-    <dialog id="modelDlg" aria-labelledby="modelTitle">
-      <form method="dialog">
-        <h2 id="modelTitle">Download the accurate face finder?</h2>
-        <p>
-          This is a small neural network (<strong>YuNet</strong>, MIT licence, <strong id="modelSize">≈ 230 KB</strong>). It
-          finds faces turned sideways or looking down far more often than the built-in finder.
-        </p>
-        <p class="note">
-          It is downloaded once from this site, kept in your browser cache, and run on your device. Your photos and
-          videos are still never uploaded.
-        </p>
-        <div class="dlg-actions">
-          <button value="cancel" class="btn ghost" id="modelNo">No, keep standard</button>
-          <button value="ok" class="btn primary" id="modelYes">Download &amp; use</button>
-        </div>
-      </form>
-    </dialog>
 
     <script type="module" src="/src/main.ts"></script>
   </body>

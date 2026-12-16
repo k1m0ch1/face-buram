@@ -56,6 +56,8 @@ pub struct Engine {
     /// Multi-scale YuNet; the model is embedded in this wasm (no download).
     multi: MultiYuNet,
     use_accurate: bool,
+    /// Still-image strictness for the accurate detector: 0 normal, 1 safe (default), 2 very safe.
+    still_level: u8,
     censor: Censor,
     opts: CensorOptions,
     buf: Vec<u8>,
@@ -76,6 +78,7 @@ impl Engine {
             multi: MultiYuNet::load(buram_core::yunet::embedded_model())
                 .map_err(|e| err(e.to_string()))?,
             use_accurate: true,
+            still_level: 1,
             censor: Censor::new(seed),
             opts: CensorOptions::default(),
             buf: Vec::new(),
@@ -87,6 +90,12 @@ impl Engine {
     /// Switch between the accurate multi-scale YuNet (`true`, default) and PICO (`false`).
     pub fn use_accurate(&mut self, on: bool) {
         self.use_accurate = on;
+    }
+
+    /// Strictness for still images: 0 = fewer false boxes, 1 = safe (default), 2 = very safe
+    /// (also covers doubtful boxes).
+    pub fn set_still_level(&mut self, level: u8) {
+        self.still_level = level.min(2);
     }
 
     /// Scales (longest side, px) the accurate detector runs at.
@@ -164,7 +173,15 @@ impl Engine {
                 .multi
                 .detect_rgba(rgba, w, h)
                 .map_err(|e| err(e.to_string()))?;
-            return Ok(to_flat(&MultiYuNet::filter_still(all, w, h)));
+            let kept = match self.still_level {
+                2 => all.into_iter().filter(|b| b.score >= 30.0).collect(),
+                0 => MultiYuNet::filter_still(all, w, h)
+                    .into_iter()
+                    .filter(|b| b.agree >= 2 || b.score >= 75.0)
+                    .collect(),
+                _ => MultiYuNet::filter_still(all, w, h),
+            };
+            return Ok(to_flat(&kept));
         }
         Ok(to_flat(&self.det.detect_rgba(rgba, w, h)))
     }
