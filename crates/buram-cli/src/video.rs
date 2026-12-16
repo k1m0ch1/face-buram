@@ -356,7 +356,9 @@ fn censor_pass(args: &Args, setup: &Setup, info: &Info, plan: &Plan, tmp: &Path)
         .arg("-i")
         .arg(args.input())
         // video from the raw pipe, audio (if any) copied bit-exact from the original
-        .args(["-map", "0:v:0", "-map", "1:a?", "-c:a", "copy"])
+        .args(["-map", "0:v:0", "-map", "1:a?"])
+        // WebM only holds Opus/Vorbis audio; everything else keeps the original audio bit-exact
+        .args(["-c:a", if ext == "webm" { "libopus" } else { "copy" }])
         // strip metadata: global, per-stream, chapters; drop data/subtitle streams (GPS telemetry...)
         .args([
             "-map_metadata",
@@ -377,8 +379,11 @@ fn censor_pass(args: &Args, setup: &Setup, info: &Info, plan: &Plan, tmp: &Path)
             "+bitexact",
         ])
         .args(["-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p"])
-        .args(["-c:v", args.encoder(), "-crf"])
+        .args(["-c:v", args.encoder(&ext), "-crf"])
         .arg(args.crf().to_string());
+    if args.encoder(&ext) == "libvpx-vp9" {
+        enc_cmd.args(["-b:v", "0", "-row-mt", "1"]); // constant-quality VP9
+    }
     if ext == "mp4" || ext == "mov" || ext == "m4v" {
         enc_cmd.args(["-movflags", "+faststart"]);
     }

@@ -72,7 +72,7 @@ buram photo.jpg -m blur --allow-insecure     # reversible! prints a warning
 | `--min-score F` | detector threshold, default `8` (lower = more faces, safer) |
 | `--min-face PX` | smallest face to look for, default `24` |
 | `--stride N`, `--hold N` | video: detect every N frames (default 2); frames held around a face (default 12) |
-| `--encoder`, `--crf` | video encoder (default `libx264`, crf 20) |
+| `--encoder`, `--crf` | video encoder (default `libx264`, or `libvpx-vp9` + Opus audio for `.webm`; crf 20) |
 | `-j N` | detection threads |
 | `-y`, `-q` | overwrite, quiet |
 

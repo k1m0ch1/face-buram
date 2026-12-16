@@ -71,9 +71,9 @@ pub struct Args {
     /// Video: frames held before/after a face is seen (flash protection; default ~0.4 s)
     #[arg(long)]
     hold: Option<u32>,
-    /// Video: x264/x265/... encoder passed to ffmpeg
-    #[arg(long, default_value = "libx264")]
-    encoder: String,
+    /// Video: encoder passed to ffmpeg (default: libx264, or libvpx-vp9 for .webm output)
+    #[arg(long)]
+    encoder: Option<String>,
     /// Video: constant rate factor (lower = better quality)
     #[arg(long, default_value_t = 20)]
     crf: u32,
@@ -270,8 +270,12 @@ impl Args {
     pub fn hold(&self) -> Option<u32> {
         self.hold
     }
-    pub fn encoder(&self) -> &str {
-        &self.encoder
+    pub fn encoder(&self, ext: &str) -> &str {
+        match (&self.encoder, ext) {
+            (Some(e), _) => e,
+            (None, "webm") => "libvpx-vp9",
+            (None, _) => "libx264",
+        }
     }
     pub fn crf(&self) -> u32 {
         self.crf
