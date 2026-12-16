@@ -39,5 +39,6 @@ fn main() {
         }
         i += 1;
     }
+    let _ = ch.wait();
     println!("{cuts:?}");
 }

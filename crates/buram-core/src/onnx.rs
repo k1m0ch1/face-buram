@@ -377,12 +377,191 @@ impl Model {
     }
 }
 
+// ───────────────────────── GEMM kernel ─────────────────────────
+
+/// `C[m×n] += A[m×k] · B[k×n]` (row-major, `B` row stride `ldb`, `C` row stride `ldc`).
+/// Register-tiled (4 rows × 16 columns); the AVX2+FMA build is picked at run time on x86-64.
+#[allow(clippy::too_many_arguments)]
+fn gemm(a: &[f32], m: usize, k: usize, b: &[f32], ldb: usize, n: usize, c: &mut [f32], ldc: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: the features were just detected.
+            unsafe { gemm_avx2(a, m, k, b, ldb, n, c, ldc) };
+            return;
+        }
+    }
+    gemm_generic(a, m, k, b, ldb, n, c, ldc);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemm_avx2(
+    a: &[f32],
+    m: usize,
+    k: usize,
+    b: &[f32],
+    ldb: usize,
+    n: usize,
+    c: &mut [f32],
+    ldc: usize,
+) {
+    use std::arch::x86_64::*;
+    const NB: usize = 64; // columns packed at once (k·NB floats stay in L1)
+    let mut pack: Vec<f32> = vec![0.0; k * NB];
+    let mut j0 = 0;
+    while j0 < n {
+        let nb = NB.min(n - j0);
+        // Columns that fill whole 16-wide tiles use the fast kernel; the ragged tail is scalar.
+        let nfull = nb / 16 * 16;
+        if nfull > 0 {
+            for p in 0..k {
+                pack[p * NB..p * NB + nfull]
+                    .copy_from_slice(&b[p * ldb + j0..p * ldb + j0 + nfull]);
+            }
+            let mut i = 0;
+            while i + 4 <= m {
+                let mut jj = 0;
+                while jj < nfull {
+                    let mut acc = [_mm256_setzero_ps(); 8];
+                    for p in 0..k {
+                        let bp = pack.as_ptr().add(p * NB + jj);
+                        let b0 = _mm256_loadu_ps(bp);
+                        let b1 = _mm256_loadu_ps(bp.add(8));
+                        for r in 0..4 {
+                            let w = _mm256_set1_ps(*a.get_unchecked((i + r) * k + p));
+                            acc[2 * r] = _mm256_fmadd_ps(w, b0, acc[2 * r]);
+                            acc[2 * r + 1] = _mm256_fmadd_ps(w, b1, acc[2 * r + 1]);
+                        }
+                    }
+                    for r in 0..4 {
+                        let dst = c.as_mut_ptr().add((i + r) * ldc + j0 + jj);
+                        _mm256_storeu_ps(dst, _mm256_add_ps(_mm256_loadu_ps(dst), acc[2 * r]));
+                        _mm256_storeu_ps(
+                            dst.add(8),
+                            _mm256_add_ps(_mm256_loadu_ps(dst.add(8)), acc[2 * r + 1]),
+                        );
+                    }
+                    jj += 16;
+                }
+                i += 4;
+            }
+            // leftover rows (m % 4) on the packed block
+            while i < m {
+                let mut jj = 0;
+                while jj < nfull {
+                    let mut a0 = _mm256_setzero_ps();
+                    let mut a1 = _mm256_setzero_ps();
+                    for p in 0..k {
+                        let bp = pack.as_ptr().add(p * NB + jj);
+                        let w = _mm256_set1_ps(*a.get_unchecked(i * k + p));
+                        a0 = _mm256_fmadd_ps(w, _mm256_loadu_ps(bp), a0);
+                        a1 = _mm256_fmadd_ps(w, _mm256_loadu_ps(bp.add(8)), a1);
+                    }
+                    let dst = c.as_mut_ptr().add(i * ldc + j0 + jj);
+                    _mm256_storeu_ps(dst, _mm256_add_ps(_mm256_loadu_ps(dst), a0));
+                    _mm256_storeu_ps(dst.add(8), _mm256_add_ps(_mm256_loadu_ps(dst.add(8)), a1));
+                    jj += 16;
+                }
+                i += 1;
+            }
+        }
+        if nfull < nb {
+            for i in 0..m {
+                let ar = &a[i * k..(i + 1) * k];
+                let dst = &mut c[i * ldc + j0 + nfull..i * ldc + j0 + nb];
+                for p in 0..k {
+                    let w = ar[p];
+                    for (d, s) in dst
+                        .iter_mut()
+                        .zip(&b[p * ldb + j0 + nfull..p * ldb + j0 + nb])
+                    {
+                        *d += w * s;
+                    }
+                }
+            }
+        }
+        j0 += nb;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn gemm_generic(
+    a: &[f32],
+    m: usize,
+    k: usize,
+    b: &[f32],
+    ldb: usize,
+    n: usize,
+    c: &mut [f32],
+    ldc: usize,
+) {
+    const NR: usize = 16;
+    let mut i = 0;
+    while i + 4 <= m {
+        let (a0, a1, a2, a3) = (
+            &a[i * k..(i + 1) * k],
+            &a[(i + 1) * k..(i + 2) * k],
+            &a[(i + 2) * k..(i + 3) * k],
+            &a[(i + 3) * k..(i + 4) * k],
+        );
+        let mut j = 0;
+        while j + NR <= n {
+            let mut acc = [[0f32; NR]; 4];
+            for p in 0..k {
+                let bp: &[f32; NR] = b[p * ldb + j..p * ldb + j + NR].try_into().unwrap();
+                let w = [a0[p], a1[p], a2[p], a3[p]];
+                for r in 0..4 {
+                    for q in 0..NR {
+                        acc[r][q] += w[r] * bp[q];
+                    }
+                }
+            }
+            for (r, row) in acc.iter().enumerate() {
+                let dst = &mut c[(i + r) * ldc + j..(i + r) * ldc + j + NR];
+                for q in 0..NR {
+                    dst[q] += row[q];
+                }
+            }
+            j += NR;
+        }
+        if j < n {
+            for r in 0..4 {
+                let ar = &a[(i + r) * k..(i + r + 1) * k];
+                let dst = &mut c[(i + r) * ldc + j..(i + r) * ldc + n];
+                for p in 0..k {
+                    let w = ar[p];
+                    for (d, s) in dst.iter_mut().zip(&b[p * ldb + j..p * ldb + n]) {
+                        *d += w * s;
+                    }
+                }
+            }
+        }
+        i += 4;
+    }
+    while i < m {
+        let ar = &a[i * k..(i + 1) * k];
+        let dst = &mut c[i * ldc..i * ldc + n];
+        for p in 0..k {
+            let w = ar[p];
+            for (d, s) in dst.iter_mut().zip(&b[p * ldb..p * ldb + n]) {
+                *d += w * s;
+            }
+        }
+        i += 1;
+    }
+}
+
 // ───────────────────────── executor ─────────────────────────
 
 /// Reusable executor state: a pool of f32 buffers recycled between ops and between frames.
 #[derive(Default)]
 pub struct Runner {
     pool: Vec<Vec<f32>>,
+    col: Vec<f32>,
 }
 
 pub struct Outputs {
@@ -402,6 +581,7 @@ impl Outputs {
 type Live = HashMap<usize, (Vec<usize>, Vec<f32>)>;
 
 impl Runner {
+    #[inline(always)]
     fn take(&mut self, len: usize) -> Vec<f32> {
         // best fit: smallest pooled buffer with enough capacity
         let mut best: Option<usize> = None;
@@ -426,6 +606,36 @@ impl Runner {
 
     /// Run the model on an NCHW f32 input.
     pub fn run(
+        &mut self,
+        m: &Model,
+        shape: [usize; 4],
+        input: &[f32],
+    ) -> Result<Outputs, OnnxError> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: the features were just detected.
+                return unsafe { self.run_avx2(m, shape, input) };
+            }
+        }
+        self.run_impl(m, shape, input)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn run_avx2(
+        &mut self,
+        m: &Model,
+        shape: [usize; 4],
+        input: &[f32],
+    ) -> Result<Outputs, OnnxError> {
+        self.run_impl(m, shape, input)
+    }
+
+    #[inline(always)]
+    fn run_impl(
         &mut self,
         m: &Model,
         shape: [usize; 4],
@@ -463,6 +673,7 @@ impl Runner {
         Ok(res)
     }
 
+    #[inline(always)]
     fn exec(
         &mut self,
         m: &Model,
@@ -610,6 +821,7 @@ impl Runner {
         }
     }
 
+    #[inline(always)]
     fn conv(
         &mut self,
         n: &Node,
@@ -641,17 +853,8 @@ impl Runner {
         }
         let wv = &w.f;
         if kh == 1 && kw == 1 && sh == 1 && sw == 1 && group == 1 {
-            // pointwise: out[oc,:] += w[oc,ic] * in[ic,:]  (contiguous inner loop → SIMD)
-            let plane = h * wd;
-            for oc in 0..cout {
-                let dst = &mut o[oc * plane..(oc + 1) * plane];
-                for ic in 0..cin {
-                    let wgt = wv[oc * cin + ic];
-                    for (d, s) in dst.iter_mut().zip(&x[ic * plane..(ic + 1) * plane]) {
-                        *d += wgt * s;
-                    }
-                }
-            }
+            // pointwise: C[cout × plane] += W[cout × cin] · X[cin × plane]
+            gemm(wv, cout, cin, x, h * wd, h * wd, &mut o, h * wd);
         } else if group == cin && cin == cout && cpg == 1 {
             // depthwise
             for c in 0..cout {
@@ -692,32 +895,51 @@ impl Runner {
                 }
             }
         } else {
-            // generic (used for the 3→16 stem)
+            // generic: row-band im2col + GEMM (used for the 3→16 stem). Each group is done apart.
             let ocg = cout / group;
-            for oc in 0..cout {
-                let g = oc / ocg;
-                for ic in 0..cpg {
-                    let c = g * cpg + ic;
-                    for ky in 0..kh {
-                        for kx in 0..kw {
-                            let wgt = wv[((oc * cpg + ic) * kh + ky) * kw + kx];
-                            for oy in 0..oh {
-                                let iy = (oy * sh + ky) as isize - pt as isize;
-                                if iy < 0 || iy >= h as isize {
-                                    continue;
-                                }
-                                for ox in 0..ow {
-                                    let ix = (ox * sw + kx) as isize - pl as isize;
-                                    if ix >= 0 && (ix as usize) < wd {
-                                        o[oc * oh * ow + oy * ow + ox] +=
-                                            wgt * x[c * h * wd + iy as usize * wd + ix as usize];
+            let kk = cpg * kh * kw;
+            let band = (8192 / ow.max(1)).clamp(1, oh);
+            let mut col = std::mem::take(&mut self.col);
+            col.clear();
+            col.resize(kk * band * ow, 0.0);
+            for g in 0..group {
+                let mut y0 = 0;
+                while y0 < oh {
+                    let rows = band.min(oh - y0);
+                    let npix = rows * ow;
+                    for ic in 0..cpg {
+                        let c = g * cpg + ic;
+                        for ky in 0..kh {
+                            for kx in 0..kw {
+                                let r = (ic * kh + ky) * kw + kx;
+                                for ry in 0..rows {
+                                    let iy = ((y0 + ry) * sh + ky) as isize - pt as isize;
+                                    let dst =
+                                        &mut col[r * npix + ry * ow..r * npix + (ry + 1) * ow];
+                                    if iy < 0 || iy >= h as isize {
+                                        dst.fill(0.0);
+                                        continue;
+                                    }
+                                    let row = &x[c * h * wd + iy as usize * wd..][..wd];
+                                    for (ox, d) in dst.iter_mut().enumerate() {
+                                        let ix = (ox * sw + kx) as isize - pl as isize;
+                                        *d = if ix >= 0 && (ix as usize) < wd {
+                                            row[ix as usize]
+                                        } else {
+                                            0.0
+                                        };
                                     }
                                 }
                             }
                         }
                     }
+                    let wg = &wv[g * ocg * kk..(g + 1) * ocg * kk];
+                    let cdst = &mut o[g * ocg * oh * ow + y0 * ow..];
+                    gemm(wg, ocg, kk, &col, npix, npix, cdst, oh * ow);
+                    y0 += rows;
                 }
             }
+            self.col = col;
         }
         Ok((vec![1, cout, oh, ow], o))
     }
@@ -771,6 +993,27 @@ mod tests {
     }
 
     /// 1×1 conv (2→1 channels, weights [1,2], bias 0.5) followed by Relu, built by hand.
+    #[test]
+    fn gemm_matches_naive() {
+        for &(m, k, n) in &[
+            (16usize, 16usize, 100usize),
+            (7, 5, 37),
+            (64, 32, 64),
+            (1, 3, 130),
+        ] {
+            let a: Vec<f32> = (0..m * k).map(|i| ((i * 7 % 13) as f32) - 6.0).collect();
+            let b: Vec<f32> = (0..k * n).map(|i| ((i * 5 % 11) as f32) * 0.5).collect();
+            let mut c = vec![1.0f32; m * n];
+            gemm(&a, m, k, &b, n, n, &mut c, n);
+            for i in 0..m {
+                for j in 0..n {
+                    let want: f32 = 1.0 + (0..k).map(|p| a[i * k + p] * b[p * n + j]).sum::<f32>();
+                    assert!((c[i * n + j] - want).abs() < 1e-3, "{m}x{k}x{n} at {i},{j}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn tiny_graph_runs() {
         let mut g = Vec::new();

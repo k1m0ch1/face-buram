@@ -9,7 +9,27 @@ fn main() {
     let fps: f32 = a[2].parse().unwrap();
     let (w, h): (u32, u32) = (a[3].parse().unwrap(), a[4].parse().unwrap());
     let stride: u32 = a.get(5).map(|s| s.parse().unwrap()).unwrap_or(1);
-    let mut t = Tracker::new(TrackerConfig::accurate(fps, stride, w.min(h)));
+    let mut cfg = TrackerConfig::accurate(fps, stride, w.min(h));
+    // dev knobs: TUNE="strong_agree=2,strong_multi_score=70,loose_score=999,..."
+    for kv in std::env::var("TUNE").unwrap_or_default().split(',') {
+        if let Some((k, v)) = kv.split_once('=') {
+            let f: f32 = v.parse().unwrap();
+            match k {
+                "strong_agree" => cfg.strong_agree = f as u8,
+                "strong_multi_score" => cfg.strong_multi_score = f,
+                "loose_agree_score" => cfg.loose_agree_score = f,
+                "loose_score" => cfg.loose_score = f,
+                "scene_min_frames" => cfg.scene_min_frames = f as u32,
+                "max_gap" => cfg.max_gap = f as u32,
+                "hold" => {
+                    cfg.hold_before = f as u32;
+                    cfg.hold_after = f as u32
+                }
+                _ => panic!("unknown knob {k}"),
+            }
+        }
+    }
+    let mut t = Tracker::new(cfg);
     for (i, f) in v.frames.iter().enumerate() {
         if v.cuts.contains(&i) {
             t.mark_cut();
@@ -20,6 +40,26 @@ fn main() {
             vec![]
         };
         t.push(&dets);
+    }
+    if let Some(path) = a.get(6) {
+        let mut o = String::from("[");
+        for (i, (sc, obs)) in t.raw_tracks().iter().enumerate() {
+            if i > 0 {
+                o.push(',');
+            }
+            let v: Vec<String> = obs
+                .iter()
+                .map(|(f, b)| {
+                    format!(
+                        "[{f},{:.1},{:.1},{:.1},{:.1},{:.1},{}]",
+                        b.x, b.y, b.w, b.h, b.score, b.agree
+                    )
+                })
+                .collect();
+            o.push_str(&format!("[{sc},[{}]]", v.join(",")));
+        }
+        o.push(']');
+        std::fs::write(path, o).unwrap();
     }
     let p = t.finish();
     let mut out = String::from("[");

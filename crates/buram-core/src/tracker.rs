@@ -178,6 +178,14 @@ impl Tracker {
         }
     }
 
+    /// Raw tracks (scene, observations) before acceptance filtering. Dev/analysis only.
+    pub fn raw_tracks(&self) -> Vec<(u32, Vec<(u32, FaceBox)>)> {
+        self.tracks
+            .iter()
+            .map(|t| (t.scene, t.obs.clone()))
+            .collect()
+    }
+
     /// Number of frames pushed so far.
     pub fn frames(&self) -> u32 {
         self.frame
