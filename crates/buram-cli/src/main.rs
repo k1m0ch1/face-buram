@@ -65,7 +65,7 @@ pub struct Args {
     #[arg(long)]
     stride: Option<u32>,
     /// Video, accurate detector: run its most expensive scale only every N-th detection
-    /// (default 1 = every frame, best recall; 2 is ~1.6x faster, a little more recall loss)
+    /// (default 2 = every other detection, ~1.6x faster than 1 with ~1.5 % less recall; 1 = every frame)
     #[arg(long)]
     hi_every: Option<u32>,
     /// Video: frames held before/after a face is seen (flash protection; default ~0.4 s)
@@ -256,7 +256,7 @@ impl Args {
     }
     pub fn hi_every(&self, kind: det::Kind) -> u32 {
         if kind == det::Kind::Accurate {
-            self.hi_every.unwrap_or(1).max(1)
+            self.hi_every.unwrap_or(2).max(1)
         } else {
             1
         }
