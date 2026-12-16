@@ -736,23 +736,35 @@ mod tests {
 
     #[test]
     fn interpolates_missed_frames_and_holds_ends() {
-        // detected on frames 5,6, (miss 7,8,9), 10,11 — moving right 2px/frame
-        let mut frames = vec![vec![]; 20];
-        for f in [5u32, 6, 10, 11] {
+        // detected on frames 15,16, (miss 17,18,19), 20,21 — moving right 2px/frame
+        let mut frames = vec![vec![]; 30];
+        for f in [15u32, 16, 20, 21] {
             frames[f as usize] = vec![fb(100.0 + 2.0 * f as f32, 50.0, 40.0, 10.0)];
         }
         let p = plan(&frames);
-        assert_eq!(p.frames(), 20);
-        for f in 2..=15 {
+        assert_eq!(p.frames(), 30);
+        for f in 12..=25 {
             assert_eq!(p.frame(f).len(), 1, "frame {f} should be covered");
         }
-        assert!(p.frame(1).is_empty() && p.frame(16).is_empty());
-        // interpolated frame 8 ≈ x=116
-        let b = p.frame(8)[0];
-        assert!((b.x - 116.0).abs() < 0.5, "{b:?}");
+        assert!(p.frame(11).is_empty() && p.frame(26).is_empty());
+        // interpolated frame 18 ≈ x=136
+        let b = p.frame(18)[0];
+        assert!((b.x - 136.0).abs() < 0.5, "{b:?}");
         // hold-before uses first observation, hold-after the last
-        assert_eq!(p.frame(2)[0].x, 110.0);
-        assert_eq!(p.frame(15)[0].x, 122.0);
+        assert_eq!(p.frame(12)[0].x, 130.0);
+        assert_eq!(p.frame(25)[0].x, 142.0);
+    }
+
+    #[test]
+    fn face_at_the_start_of_a_scene_is_covered_from_its_first_frame() {
+        let mut frames = vec![vec![]; 20];
+        for f in [5usize, 6] {
+            frames[f] = vec![fb(100.0, 50.0, 40.0, 10.0)];
+        }
+        let p = plan(&frames); // hold_before = 3, but frame 5 is within 2x of the scene start
+        for f in 0..=8 {
+            assert_eq!(p.frame(f).len(), 1, "frame {f}");
+        }
     }
 
     #[test]
