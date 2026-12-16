@@ -5,7 +5,6 @@ $repo = Split-Path -Parent $PSScriptRoot
 $targets = @(
   @{ Dir = "$repo\.git\logs"; Filter = "HEAD" },
   @{ Dir = $repo; Filter = ".agent-logs-loop.out" },
-  @{ Dir = "$repo.agent-logs"; Filter = "*.jsonl" },
   @{ Dir = $repo; Filter = "findings-*.md" }
 )
 $watchers = foreach ($t in $targets) {
