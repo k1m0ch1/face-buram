@@ -19,7 +19,7 @@ assert.throws(() => eng.set_options("blur", 0, 0, 0, true, 0.5, 0.5, false), /re
 eng.set_options("noise", 0, 0, 0, true, 0.5, 0.5, false);
 
 const t = new VideoTracker(30, 5, 1);
-const fake = new Float32Array([10, 10, 40, 40, 30]);
+const fake = new Float32Array([10, 10, 40, 40, 30, 0]); // x,y,w,h,score,agree
 for (let i = 0; i < 3; i++) t.push(fake);
 for (let i = 0; i < 3; i++) t.push(new Float32Array());
 const plan = t.finish();
@@ -35,7 +35,10 @@ const rgba = new Uint8Array(
   execFileSync("ffmpeg", ["-v", "error", "-i", fixture, "-f", "rawvideo", "-pix_fmt", "rgba", "-"], { maxBuffer: 1 << 28 }),
 );
 assert.equal(rgba.length, w * h * 4);
-const boxes = eng.detect(rgba, w, h);
+const boxes = eng.detect(rgba, w, h); // accurate multi-scale YuNet (embedded) is the default
+eng.use_accurate(false);
+assert.ok(eng.detect(rgba, w, h).length >= 5, "PICO fallback found nothing");
+eng.use_accurate(true);
 console.log("boxes", Array.from(boxes).map((v) => Math.round(v)));
 assert.ok(boxes.length >= 5, "no face detected");
 const before = rgba.slice();
