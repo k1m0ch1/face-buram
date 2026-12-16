@@ -656,3 +656,19 @@ dialog h2 {
 .compare img {
   max-height: 62vh;
 }
+
+.overlay circle.handle-dot {
+  fill: var(--accent);
+  stroke: #000;
+  stroke-width: 2;
+  cursor: nwse-resize;
+  vector-effect: non-scaling-stroke;
+}
+.overlay rect.selected {
+  stroke-width: 4;
+}
+.overlay rect:focus-visible {
+  outline: none;
+  stroke: #fff;
+  stroke-dasharray: 8 6;
+}

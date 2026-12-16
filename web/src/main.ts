@@ -5,15 +5,22 @@ import { INSECURE_MODES, SECURE_MODES } from "./types";
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
 // ───────────────────────── worker ─────────────────────────
-const worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
+let worker!: Worker;
 const send = (m: ToWorker) => worker.postMessage(m);
+/** (Re)start the engine worker. wasm memory never shrinks, so after a huge photo we start fresh. */
+function spawnWorker() {
+  worker?.terminate();
+  worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
+  worker.onerror = (e) => {
+    setStatus(`The worker crashed: ${e.message || "unknown error"}. Reload the page and try again.`, "err");
+    showProgress(false);
+  };
+  worker.onmessage = onWorkerMessage;
+}
+const BIG_IMAGE_PIXELS = 12_000_000;
 let reqId = 0;
 let wasmReady = false;
 
-worker.onerror = (e) => {
-  setStatus(`The worker crashed: ${e.message || "unknown error"}. Reload the page and try again.`, "err");
-  showProgress(false);
-};
 
 // ───────────────────────── state ─────────────────────────
 type Kind = "image" | "video";
@@ -30,6 +37,7 @@ let videoUrl = "";
 let activeId = 0;
 let editing = false;
 let recensorTimer: number | undefined;
+let bigImageDone = false;
 
 const MODE_INFO: Record<Mode, { label: string; desc: string }> = {
   solid: { label: "Solid", desc: "A flat fill. Nothing of the face remains. Strongest option." },
@@ -304,6 +312,11 @@ function resetView() {
 
 function loadFile(f: File) {
   if (activeId) send({ type: "cancel", id: activeId });
+  if (bigImageDone) {
+    bigImageDone = false;
+    spawnWorker();
+    wasmReady = false;
+  }
   resetView();
   const isVideo = f.type.startsWith("video/") || /\.(mp4|mov|m4v|webm|mkv)$/i.test(f.name);
   const isImage = f.type.startsWith("image/") || /\.(jpe?g|png|webp|bmp|gif|avif)$/i.test(f.name);
@@ -371,25 +384,79 @@ function outputType() {
   return t === "image/jpeg" || t === "image/webp" ? t : "image/png";
 }
 
+// ── box editing (photos): click = remove, drag = move, corner handle = resize, keys = nudge, Ctrl+Z = undo
+const undoStack: { boxes: number[]; manual: number[] }[] = [];
+function setUndoEnabled() {
+  ($("undo") as HTMLButtonElement).disabled = undoStack.length === 0;
+}
+function pushUndo() {
+  undoStack.push({ boxes: boxes.slice(), manual: [...manual] });
+  if (undoStack.length > 50) undoStack.shift();
+  setUndoEnabled();
+}
+function undo() {
+  const u = undoStack.pop();
+  if (!u) return;
+  boxes = u.boxes;
+  manual = new Set(u.manual);
+  setUndoEnabled();
+  drawOverlay();
+  optionsChanged();
+}
+$("undo").addEventListener("click", undo);
+window.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && editing) {
+    e.preventDefault();
+    undo();
+  }
+});
+
+const SVGNS = "http://www.w3.org/2000/svg";
+let selected = -1;
+
 function drawOverlay() {
   const svg = $("overlay") as unknown as SVGSVGElement;
   svg.setAttribute("viewBox", `0 0 ${imgSize.w} ${imgSize.h}`);
   svg.innerHTML = "";
+  const hr = Math.max(8, imgSize.w / 90); // handle radius in image px
   for (let i = 0; i < boxes.length / 5; i++) {
     const [x, y, w, h] = boxes.slice(i * 5, i * 5 + 4);
-    const r = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+    const r = document.createElementNS(SVGNS, "rect");
     r.setAttribute("x", String(x));
     r.setAttribute("y", String(y));
     r.setAttribute("width", String(w));
     r.setAttribute("height", String(h));
     r.setAttribute("rx", String(w * 0.5));
+    r.setAttribute("tabindex", "0");
+    r.setAttribute("role", "button");
+    r.setAttribute("aria-label", `Cover area ${i + 1}. Arrow keys move, plus and minus resize, Delete removes.`);
     if (manual.has(i)) r.classList.add("manual");
+    if (i === selected) r.classList.add("selected");
     r.dataset.i = String(i);
-    const title = document.createElementNS("http://www.w3.org/2000/svg", "title");
-    title.textContent = "Click to remove this box";
+    r.dataset.kind = "box";
+    const title = document.createElementNS(SVGNS, "title");
+    title.textContent = "Click to remove · drag to move · corner handle to resize";
     r.appendChild(title);
     svg.appendChild(r);
+    const hd = document.createElementNS(SVGNS, "circle");
+    hd.setAttribute("cx", String(x + w));
+    hd.setAttribute("cy", String(y + h));
+    hd.setAttribute("r", String(hr));
+    hd.classList.add("handle-dot");
+    hd.dataset.i = String(i);
+    hd.dataset.kind = "handle";
+    svg.appendChild(hd);
   }
+  if (selected >= 0) svg.querySelector<SVGElement>(`rect[data-i="${selected}"]`)?.focus();
+}
+
+function removeBox(i: number) {
+  pushUndo();
+  boxes.splice(i * 5, 5);
+  manual = new Set([...manual].filter((m) => m !== i).map((m) => (m > i ? m - 1 : m)));
+  selected = -1;
+  drawOverlay();
+  optionsChanged();
 }
 
 function setEditing(on: boolean) {
@@ -397,6 +464,7 @@ function setEditing(on: boolean) {
   $("compare").classList.toggle("editing", on);
   ($("overlay") as unknown as SVGElement).toggleAttribute("hidden", !on);
   $("editHint").hidden = !on;
+  $("undo").hidden = !on;
   $("tabEdit").setAttribute("aria-selected", String(on));
   $("tabCompare").setAttribute("aria-selected", String(!on));
   if (on) drawOverlay();
@@ -404,62 +472,123 @@ function setEditing(on: boolean) {
 $("tabEdit").addEventListener("click", () => setEditing(true));
 $("tabCompare").addEventListener("click", () => setEditing(false));
 
-// click a box to remove, drag to add
 {
   const svg = $("overlay") as unknown as SVGSVGElement;
-  let start: { x: number; y: number } | null = null;
-  let ghost: SVGRectElement | null = null;
+  type Drag =
+    | { t: "add"; sx: number; sy: number; ghost: SVGRectElement }
+    | { t: "move"; i: number; px: number; py: number; ox: number; oy: number; moved: boolean }
+    | { t: "resize"; i: number; ox: number; oy: number };
+  let drag: Drag | null = null;
   const pt = (e: PointerEvent) => {
     const r = svg.getBoundingClientRect();
     return { x: ((e.clientX - r.left) / r.width) * imgSize.w, y: ((e.clientY - r.top) / r.height) * imgSize.h };
   };
+  const sq = (a: { x: number; y: number }, b: { x: number; y: number }) => {
+    const size = Math.max(Math.abs(b.x - a.x), Math.abs(b.y - a.y));
+    return { x: b.x < a.x ? a.x - size : a.x, y: b.y < a.y ? a.y - size : a.y, size };
+  };
   svg.addEventListener("pointerdown", (e) => {
     const target = e.target as SVGElement;
-    if (target.tagName === "rect" && (target as SVGRectElement).dataset.i !== undefined && !(target as SVGRectElement).dataset.ghost) {
-      const i = Number((target as SVGRectElement).dataset.i);
-      boxes.splice(i * 5, 5);
-      manual = new Set([...manual].filter((m) => m !== i).map((m) => (m > i ? m - 1 : m)));
-      drawOverlay();
-      optionsChanged();
-      return;
-    }
+    const p = pt(e);
+    const i = target.dataset.i !== undefined ? Number(target.dataset.i) : -1;
     svg.setPointerCapture(e.pointerId);
-    start = pt(e);
-    ghost = document.createElementNS("http://www.w3.org/2000/svg", "rect");
-    ghost.dataset.ghost = "1";
-    ghost.setAttribute("rx", "8");
-    svg.appendChild(ghost);
+    if (target.dataset.kind === "handle" && i >= 0) {
+      pushUndo();
+      drag = { t: "resize", i, ox: boxes[i * 5], oy: boxes[i * 5 + 1] };
+    } else if (target.dataset.kind === "box" && i >= 0) {
+      drag = { t: "move", i, px: p.x, py: p.y, ox: boxes[i * 5], oy: boxes[i * 5 + 1], moved: false };
+    } else {
+      const ghost = document.createElementNS(SVGNS, "rect");
+      ghost.dataset.ghost = "1";
+      ghost.setAttribute("rx", "8");
+      svg.appendChild(ghost);
+      drag = { t: "add", sx: p.x, sy: p.y, ghost };
+    }
   });
   svg.addEventListener("pointermove", (e) => {
-    if (!start || !ghost) return;
+    if (!drag) return;
     const p = pt(e);
-    const size = Math.max(Math.abs(p.x - start.x), Math.abs(p.y - start.y));
-    ghost.setAttribute("x", String(p.x < start.x ? start.x - size : start.x));
-    ghost.setAttribute("y", String(p.y < start.y ? start.y - size : start.y));
-    ghost.setAttribute("width", String(size));
-    ghost.setAttribute("height", String(size));
-    ghost.setAttribute("rx", String(size / 2));
+    if (drag.t === "add") {
+      const q = sq({ x: drag.sx, y: drag.sy }, p);
+      const g = drag.ghost;
+      g.setAttribute("x", String(q.x));
+      g.setAttribute("y", String(q.y));
+      g.setAttribute("width", String(q.size));
+      g.setAttribute("height", String(q.size));
+      g.setAttribute("rx", String(q.size / 2));
+    } else if (drag.t === "move") {
+      const dx = p.x - drag.px;
+      const dy = p.y - drag.py;
+      if (!drag.moved && Math.hypot(dx, dy) < imgSize.w / 200) return;
+      if (!drag.moved) pushUndo();
+      drag.moved = true;
+      boxes[drag.i * 5] = drag.ox + dx;
+      boxes[drag.i * 5 + 1] = drag.oy + dy;
+      drawOverlay();
+    } else {
+      const size = Math.max(12, Math.max(p.x - drag.ox, p.y - drag.oy));
+      boxes[drag.i * 5 + 2] = size;
+      boxes[drag.i * 5 + 3] = size;
+      drawOverlay();
+    }
   });
-  const end = (e: PointerEvent) => {
-    if (!start || !ghost) return;
-    const p = pt(e);
-    const size = Math.max(Math.abs(p.x - start.x), Math.abs(p.y - start.y));
-    const x = p.x < start.x ? start.x - size : start.x;
-    const y = p.y < start.y ? start.y - size : start.y;
-    ghost.remove();
-    ghost = null;
-    start = null;
-    if (size >= 12) {
-      manual.add(boxes.length / 5);
-      boxes.push(x, y, size, size, 99);
+  svg.addEventListener("pointerup", (e) => {
+    const d = drag;
+    drag = null;
+    if (!d) return;
+    if (d.t === "add") {
+      const q = sq({ x: d.sx, y: d.sy }, pt(e));
+      d.ghost.remove();
+      if (q.size >= 12) {
+        pushUndo();
+        manual.add(boxes.length / 5);
+        boxes.push(q.x, q.y, q.size, q.size, 99);
+        drawOverlay();
+        optionsChanged();
+      }
+    } else if (d.t === "move" && !d.moved) {
+      removeBox(d.i); // a plain click removes the box; Undo brings it back
+    } else {
+      selected = d.i;
       drawOverlay();
       optionsChanged();
     }
-  };
-  svg.addEventListener("pointerup", end);
+  });
   svg.addEventListener("pointercancel", () => {
-    ghost?.remove();
-    start = ghost = null;
+    if (drag?.t === "add") drag.ghost.remove();
+    drag = null;
+  });
+  svg.addEventListener("keydown", (e) => {
+    const t = e.target as SVGElement;
+    if (t.dataset.kind !== "box") return;
+    const i = Number(t.dataset.i);
+    const step = Math.max(2, imgSize.w / 200) * (e.shiftKey ? 5 : 1);
+    if (e.key === "Delete" || e.key === "Backspace") {
+      e.preventDefault();
+      removeBox(i);
+      return;
+    }
+    const before = boxes.slice();
+    if (e.key === "ArrowLeft") boxes[i * 5] -= step;
+    else if (e.key === "ArrowRight") boxes[i * 5] += step;
+    else if (e.key === "ArrowUp") boxes[i * 5 + 1] -= step;
+    else if (e.key === "ArrowDown") boxes[i * 5 + 1] += step;
+    else if (e.key === "+" || e.key === "=") {
+      boxes[i * 5 + 2] += step;
+      boxes[i * 5 + 3] += step;
+    } else if (e.key === "-") {
+      boxes[i * 5 + 2] = Math.max(12, boxes[i * 5 + 2] - step);
+      boxes[i * 5 + 3] = Math.max(12, boxes[i * 5 + 3] - step);
+    } else return;
+    e.preventDefault();
+    if (!e.repeat) {
+      undoStack.push({ boxes: before, manual: [...manual] });
+      setUndoEnabled();
+    }
+    selected = i;
+    drawOverlay();
+    clearTimeout(recensorTimer);
+    recensorTimer = window.setTimeout(censorImage, 250);
   });
 }
 
@@ -521,6 +650,11 @@ $("cancel").addEventListener("click", () => {
 
 $("again").addEventListener("click", () => {
   if (activeId) send({ type: "cancel", id: activeId });
+  if (bigImageDone) {
+    bigImageDone = false;
+    spawnWorker();
+    wasmReady = false;
+  }
   resetView();
   send({ type: "cleanup" });
   revoke(beforeUrl);
@@ -532,7 +666,7 @@ $("again").addEventListener("click", () => {
 });
 
 // ───────────────────────── worker messages ─────────────────────────
-worker.onmessage = (ev: MessageEvent<FromWorker>) => {
+function onWorkerMessage(ev: MessageEvent<FromWorker>) {
   const m = ev.data;
   if (m.type === "ready") {
     wasmReady = true;
@@ -560,6 +694,9 @@ worker.onmessage = (ev: MessageEvent<FromWorker>) => {
     case "detect-done": {
       boxes = m.boxes;
       manual = new Set();
+      undoStack.length = 0;
+      selected = -1;
+      setUndoEnabled();
       imgSize = { w: m.w, h: m.h };
       $<HTMLImageElement>("imgBefore").src = beforeUrl;
       showProgress(false);
@@ -576,6 +713,7 @@ worker.onmessage = (ev: MessageEvent<FromWorker>) => {
       break;
     }
     case "image-done": {
+      if (m.w * m.h > BIG_IMAGE_PIXELS) bigImageDone = true;
       revoke(afterUrl);
       afterUrl = URL.createObjectURL(m.blob);
       const after = $<HTMLImageElement>("imgAfter");
@@ -634,7 +772,8 @@ worker.onmessage = (ev: MessageEvent<FromWorker>) => {
       if (kind === "video") $("run").hidden = false;
       break;
   }
-};
+}
+spawnWorker();
 
 window.addEventListener("pagehide", () => send({ type: "cleanup" }));
 refreshOptionUi();

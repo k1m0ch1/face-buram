@@ -44,7 +44,7 @@ Extra hardening, always on:
 
 ## Honest limits
 
-* The default detector is **PICO** (a ~240 KB cascade, embedded — no download). It is fast and tiny but finds mostly **frontal** faces; heads turned away, looking down, small or motion-blurred faces can be missed. **Always review the output.** The web app has an *Edit faces* tool (click to remove a box, drag to add one); the CLI has `--list` and `--min-score` (lower = more sensitive) and `--pad`.
+* The default detector is **multi-scale YuNet** (a ~230 KB CNN, embedded in both the CLI and the wasm — no download); PICO (`--detector pico`, "Fast" in the web app) is a much weaker fallback. Even so, no detector is perfect: heads turned away, tiny, motion-blurred or **rotated/lying-down faces (more than ~45° tilt)** can be missed — still images are not scanned in rotated copies. **Always review the output.** The web app has an *Edit faces* tool (click a box to remove, drag to move, corner dot to resize, drag empty space to add, Ctrl+Z); the CLI has `--list`, `--export-tracks` / `--tracks` (edit face tracks as JSON and re-render) and `--min-score` / `--pad`.
 * A censored person can still be recognised by clothes, voice, body, context. buram covers faces, not identity.
 * Audio is copied untouched.
 
@@ -80,7 +80,7 @@ Video is processed as **two streaming ffmpeg pipes** (scan → tracker plan, the
 
 ## Web app
 
-`web/` — Vite + TypeScript. Detection and censoring are the Rust code compiled to WebAssembly (**≈285 KB gzip** including the model), running in a Web Worker. Video uses [Mediabunny](https://mediabunny.dev) on WebCodecs, one frame at a time with back-pressure, and streams the result into a disk-backed OPFS file, so memory is independent of video length.
+`web/` — Vite + TypeScript. Detection and censoring are the Rust code compiled to WebAssembly with SIMD (**≈510 KB gzip** including the YuNet model); video detection runs on a pool of up to 4 detector workers, running in a Web Worker. Video uses [Mediabunny](https://mediabunny.dev) on WebCodecs, one frame at a time with back-pressure, and streams the result into a disk-backed OPFS file, so memory is independent of video length.
 
 * Drag-drop / choose / paste a photo or video.
 * Photos: before/after slider, *Edit faces*, instant re-censor when you change options.

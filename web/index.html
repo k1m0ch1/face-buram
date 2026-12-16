@@ -62,7 +62,8 @@
                 <button id="tabCompare" role="tab" aria-selected="true" type="button">Before / after</button>
                 <button id="tabEdit" role="tab" aria-selected="false" type="button">Edit faces</button>
               </div>
-              <span id="editHint" class="hint" hidden>Click a box to remove it · drag on the photo to add one</span>
+              <button id="undo" class="btn ghost" type="button" hidden disabled>Undo</button>
+              <span id="editHint" class="hint" hidden>Click a box to remove it · drag it to move · corner dot resizes · drag empty space to add · Ctrl+Z undoes</span>
             </div>
             <div class="compare" id="compare">
               <img id="imgBefore" alt="Original photo" draggable="false" />
