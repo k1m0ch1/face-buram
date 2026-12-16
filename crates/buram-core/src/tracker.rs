@@ -552,7 +552,7 @@ impl Tracker {
             }
             let (s0, s1) = self.scene_bounds(t.scene, n);
             // before
-            let (f0, b0) = obs[0];
+            let (f0, _) = obs[0];
             for f in f0.saturating_sub(cfg.hold_before).max(s0)..f0 {
                 items.push((f, hold_box(&obs, 0, (f0 - f) as f32, false, cfg)));
             }
