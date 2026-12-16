@@ -22,6 +22,10 @@
     --text: #151821;
     --muted: #5d6578;
     --accent-ink: #1b1500;
+    --ok: #0f6b32;
+    --warn: #9a4a00;
+    --bad: #b42318;
+    --link: #8a5a00;
     color-scheme: light;
   }
 }
@@ -40,7 +44,7 @@ body {
   padding: 16px 20px 56px;
 }
 a {
-  color: var(--accent);
+  color: var(--link, var(--accent));
 }
 .sr-only {
   position: absolute;
@@ -616,4 +620,10 @@ dialog h2 {
   width: 0;
   background: var(--accent);
   transition: width 0.15s;
+}
+
+.insecure.flash {
+  outline: 2px solid var(--warn);
+  outline-offset: 3px;
+  border-radius: 8px;
 }

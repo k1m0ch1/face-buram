@@ -81,6 +81,19 @@ function refreshOptionUi() {
   $("sensOut").textContent = SENS[Number($<HTMLInputElement>("sens").value)].label;
 }
 
+// Clicking a locked insecure mode explains why and opens the switch that unlocks it.
+modesEl.addEventListener("click", (e) => {
+  const lab = (e.target as HTMLElement).closest<HTMLElement>(".mode.insecure");
+  if (!lab || $<HTMLInputElement>("allowInsecure").checked) return;
+  e.preventDefault();
+  const box = $<HTMLDetailsElement>("insecureBox");
+  box.open = true;
+  box.classList.add("flash");
+  setTimeout(() => box.classList.remove("flash"), 1500);
+  $<HTMLInputElement>("allowInsecure").focus();
+  $("modeDesc").textContent = "Locked: these modes can be reversed. Tick the box under “Advanced” below if you really want them.";
+});
+
 $("allowInsecure").addEventListener("change", () => {
   const on = $<HTMLInputElement>("allowInsecure").checked;
   document.querySelectorAll<HTMLInputElement>('input[name="mode"]').forEach((r) => {
@@ -356,7 +369,15 @@ window.addEventListener("paste", (e) => {
   if (f) loadFile(f);
 });
 
+/** After an error / cancel: always give the user a way to pick another file. */
+function showRecover() {
+  $("actions").hidden = false;
+  $("download").hidden = true;
+  $("saveNote").textContent = "";
+}
+
 function resetView() {
+  $("download").hidden = false;
   clearTimeout(recensorTimer);
   $("imageView").hidden = true;
   $("videoView").hidden = true;
@@ -385,6 +406,7 @@ function loadFile(f: File) {
     $("work").hidden = false;
     drop.hidden = false;
     setStatus(`“${f.name}” isn't a photo or video this tool understands.`, "err");
+    showRecover();
     return;
   }
   file = f;
@@ -631,6 +653,7 @@ worker.onmessage = (ev: MessageEvent<FromWorker>) => {
       after.src = afterUrl;
       const n = boxes.length / 5;
       const dl = $<HTMLAnchorElement>("download");
+      dl.hidden = false;
       dl.href = afterUrl;
       dl.download = downloadName(m.blob.type === "image/jpeg" ? "jpg" : m.blob.type === "image/webp" ? "webp" : "png");
       $("actions").hidden = false;
@@ -650,6 +673,7 @@ worker.onmessage = (ev: MessageEvent<FromWorker>) => {
       v.src = videoUrl;
       $("videoView").hidden = false;
       const dl = $<HTMLAnchorElement>("download");
+      dl.hidden = false;
       dl.href = videoUrl;
       dl.download = downloadName(m.ext);
       $("actions").hidden = false;
@@ -666,12 +690,14 @@ worker.onmessage = (ev: MessageEvent<FromWorker>) => {
     }
     case "canceled":
       showProgress(false);
+      showRecover();
       $<HTMLButtonElement>("cancel").disabled = false;
       setStatus("Cancelled. Nothing was saved.");
       if (kind === "video") $("run").hidden = false;
       break;
     case "error":
       showProgress(false);
+      showRecover();
       $<HTMLButtonElement>("cancel").disabled = false;
       setStatus(m.message, "err");
       if (kind === "video") $("run").hidden = false;
