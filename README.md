@@ -76,16 +76,17 @@ buram photo.jpg -m blur --allow-insecure     # reversible! prints a warning
 | `-j N` | detection threads |
 | `-y`, `-q` | overwrite, quiet |
 
-Video is processed as **two streaming ffmpeg pipes** (scan → tracker plan, then decode → censor → encode), so RAM does not depend on length. The default `accurate` detector runs YuNet at three scales (the 1920-px scale in 256-row bands to bound scratch memory) on up to 4 threads: on the 886×1920, 60 s HEVC test clip `buram` itself peaks at ~120 MB RSS for a 10 s cut (about 40 s per 10 s of video; ~4 min for 60 s on a 12-core desktop). `--detector pico` needs ~15 MB and is ~5× faster but misses most non-frontal faces.
+Video is processed as **two streaming ffmpeg pipes** (scan → tracker plan, then decode → censor → encode), so RAM does not depend on length. The default `accurate` detector runs YuNet at three scales (the 1920-px scale in 256-row bands to bound scratch memory) on up to 4 threads (the largest scale runs on every other detection, `--hi-every 2`): on the 886×1920, 60 s HEVC test clip `buram` peaks at ~120 MB RSS and takes ≈3 min 10 s on a 12-core desktop (`--hi-every 1` is ≈20 % slower and ~1.5 % higher recall). `--detector pico` needs ~15 MB and is ~5× faster but misses most non-frontal faces.
 
 ## Web app
 
-`web/` — Vite + TypeScript. Detection and censoring are the Rust code compiled to WebAssembly with SIMD (**≈510 KB gzip** including the YuNet model); video detection runs on a pool of up to 4 detector workers, running in a Web Worker. Video uses [Mediabunny](https://mediabunny.dev) on WebCodecs, one frame at a time with back-pressure, and streams the result into a disk-backed OPFS file, so memory is independent of video length.
+`web/` — Vite + TypeScript. Detection and censoring are the Rust code compiled to WebAssembly with SIMD (**≈510 KB gzip** including the YuNet model); video detection runs on a pool of up to 3 detector workers (2 on ≤4 GB devices), running in a Web Worker. Video uses [Mediabunny](https://mediabunny.dev) on WebCodecs, one frame at a time with back-pressure, and streams the result into a disk-backed OPFS file, so memory is independent of video length.
 
 * Drag-drop / choose / paste a photo or video.
 * Photos: before/after slider, *Edit faces*, instant re-censor when you change options.
 * Videos: step chips, animated bar, frames done/total, fps, ETA, **Cancel**, preview player, download.
-* Tested in Chrome: the 60 s 886×1920 clip (1792 frames) processes in ≈1m50s.
+* Speed (measured, Playwright Chromium 1208 on a 12-core Windows desktop, software H.264 decode, default *Balanced*): the face search runs at ≈3.3 video-frames/s on 886×1920 footage, so a 60 s / 1792-frame clip takes roughly 9 minutes; *Fast* ≈2× quicker, *Thorough* ≈2× slower. The page shows an estimate before you start and learns your device's real speed after the first run. Peak browser memory for that run was ≈820 MB in total (3 detector workers; renderer + GPU + workers) — over the ≤300 MB design goal, tracked in the issues.
+* After a video finishes, the page lists moments where a face area ended mid-clip (“worth a closer look”) and the review step draws the planned covers live on the video.
 * Needs a browser with WebCodecs (Chrome/Edge; recent Safari/Firefox for the codecs they support).
 
 ```sh
