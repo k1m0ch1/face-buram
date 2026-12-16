@@ -70,6 +70,12 @@ pub struct TrackerConfig {
     /// moves the face out of a static box), up to `grow_cap`.
     pub grow_rate: f32,
     pub grow_cap: f32,
+    /// Held boxes drift along the track's recent velocity (estimated from its last `vel_span`
+    /// detections) when it moves faster than `vel_min` box-widths per frame; drift is capped at
+    /// `vel_cap` box-widths per frame. A running child out-paces a static hold.
+    pub vel_min: f32,
+    pub vel_cap: f32,
+    pub vel_span: usize,
 }
 
 impl Default for TrackerConfig {
@@ -99,6 +105,9 @@ impl Default for TrackerConfig {
             scene_big_frac: 0.9,
             grow_rate: 0.0,
             grow_cap: 0.0,
+            vel_min: 0.0,
+            vel_cap: 0.5,
+            vel_span: 5,
         }
     }
 }
@@ -108,7 +117,7 @@ impl TrackerConfig {
     /// `stride` = frames between detections; `min_dim` = shorter frame side in px.
     pub fn accurate(fps: f32, stride: u32, min_dim: u32) -> Self {
         Self {
-            max_gap: 20 + stride,
+            max_gap: 40 + stride,
             hold_before: 12,
             hold_after: 12,
             min_hits: 1,
@@ -120,16 +129,17 @@ impl TrackerConfig {
             frame_min_dim: min_dim as f32,
             large_frac: 0.28,
             scene_big_frac: 0.28,
-            grow_rate: 0.15,
-            grow_cap: 1.0,
+            grow_rate: 0.25,
+            grow_cap: 1.5,
+            vel_min: 0.15,
             ..Self::default()
         }
         .with_fps(fps)
     }
 
     fn with_fps(mut self, fps: f32) -> Self {
-        // keep holds around 0.47 s at any frame rate
-        let h = (fps * 0.47).round().clamp(6.0, 30.0) as u32;
+        // keep holds around 0.55 s at any frame rate
+        let h = (fps * 0.55).round().clamp(6.0, 36.0) as u32;
         self.hold_before = h;
         self.hold_after = h;
         self
@@ -544,9 +554,9 @@ impl Tracker {
             // before
             let (f0, b0) = obs[0];
             for f in f0.saturating_sub(cfg.hold_before).max(s0)..f0 {
-                items.push((f, grow(&b0, (f0 - f) as f32, cfg)));
+                items.push((f, hold_box(&obs, 0, (f0 - f) as f32, false, cfg)));
             }
-            for pair in obs.windows(2) {
+            for (pi, pair) in obs.windows(2).enumerate() {
                 let ((fa, a), (fb, b)) = (pair[0], pair[1]);
                 items.push((fa, a));
                 let gap = fb - fa - 1;
@@ -562,17 +572,17 @@ impl Tracker {
                 } else {
                     // too long to trust interpolation: hold both ends, leave the middle alone
                     for f in fa + 1..(fa + 1 + cfg.hold_after).min(fb) {
-                        items.push((f, grow(&a, (f - fa) as f32, cfg)));
+                        items.push((f, hold_box(&obs, pi, (f - fa) as f32, true, cfg)));
                     }
                     for f in fb.saturating_sub(cfg.hold_before).max(fa + 1)..fb {
-                        items.push((f, grow(&b, (fb - f) as f32, cfg)));
+                        items.push((f, hold_box(&obs, pi + 1, (fb - f) as f32, false, cfg)));
                     }
                 }
             }
             let (fl, bl) = *obs.last().unwrap();
             items.push((fl, bl));
             for f in fl + 1..(fl + 1 + cfg.hold_after).min(s1) {
-                items.push((f, grow(&bl, (f - fl) as f32, cfg)));
+                items.push((f, hold_box(&obs, obs.len() - 1, (f - fl) as f32, true, cfg)));
             }
             items.retain(|(f, _)| *f < n);
             items.sort_by_key(|(f, _)| *f);
@@ -586,6 +596,41 @@ impl Tracker {
         }
         out
     }
+}
+
+/// Box for a frame `k` frames beyond observation `i` of `obs` with no detection of its own:
+/// forward (`fwd`, after the observation) or backward (before it). Drifts along the recent
+/// velocity of the track and grows with distance (see `vel_min`, `grow_rate`).
+fn hold_box(obs: &[(u32, FaceBox)], i: usize, k: f32, fwd: bool, cfg: &TrackerConfig) -> FaceBox {
+    let b = obs[i].1;
+    let (mut vx, mut vy) = (0.0f32, 0.0f32);
+    if cfg.vel_min > 0.0 && cfg.vel_span >= 2 {
+        // observations on the side of the track the box is held *from*
+        let (j0, j1) = if fwd {
+            (i.saturating_sub(cfg.vel_span - 1), i)
+        } else {
+            (i, (i + cfg.vel_span - 1).min(obs.len() - 1))
+        };
+        let ((fa, a), (fb, c)) = (obs[j0], obs[j1]);
+        if j1 > j0 && fb > fa {
+            let dt = (fb - fa) as f32;
+            vx = (c.cx() - a.cx()) / dt;
+            vy = (c.cy() - a.cy()) / dt;
+            let speed = vx.hypot(vy);
+            if speed < cfg.vel_min * b.w {
+                vx = 0.0;
+                vy = 0.0;
+            } else if speed > cfg.vel_cap * b.w {
+                let s = cfg.vel_cap * b.w / speed;
+                vx *= s;
+                vy *= s;
+            }
+        }
+    }
+    let sign = if fwd { 1.0 } else { -1.0 };
+    let moved = FaceBox::new(b.x + sign * vx * k, b.y + sign * vy * k, b.w, b.h, b.score)
+        .with_agree(b.agree);
+    grow(&moved, k, cfg)
 }
 
 /// Grow a held/interpolated box `k` frames away from a real detection (see `grow_rate`).

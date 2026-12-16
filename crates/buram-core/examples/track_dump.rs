@@ -27,6 +27,8 @@ fn main() {
                 "grow_rate" => cfg.grow_rate = f,
                 "grow_cap" => cfg.grow_cap = f,
                 "big_frac" => cfg.big_frac = f,
+                "vel_min" => cfg.vel_min = f,
+                "vel_cap" => cfg.vel_cap = f,
                 "loose_hits" => cfg.loose_hits = f as u32,
                 "scene_min_frames" => cfg.scene_min_frames = f as u32,
                 "max_gap" => cfg.max_gap = f as u32,
