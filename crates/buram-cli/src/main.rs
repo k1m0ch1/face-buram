@@ -2,6 +2,7 @@
 
 mod det;
 mod image_io;
+mod tracks_io;
 mod video;
 
 use anyhow::{bail, Context, Result};
@@ -79,6 +80,13 @@ pub struct Args {
     /// Detection threads (default: all cores)
     #[arg(short = 'j', long)]
     threads: Option<usize>,
+    /// Video: write the detected face tracks (editable keyframes) to this JSON file
+    #[arg(long)]
+    export_tracks: Option<PathBuf>,
+    /// Video: skip detection and censor using this (edited) tracks JSON. Set a track's
+    /// "enabled" to false to drop it, or add/extend tracks with [frame,x,y,w,h] keyframes
+    #[arg(long)]
+    tracks: Option<PathBuf>,
     /// Print detections and exit without writing anything
     #[arg(long)]
     list: bool,
@@ -252,6 +260,12 @@ impl Args {
         } else {
             1
         }
+    }
+    pub fn export_tracks(&self) -> Option<&Path> {
+        self.export_tracks.as_deref()
+    }
+    pub fn tracks(&self) -> Option<&Path> {
+        self.tracks.as_deref()
     }
     pub fn hold(&self) -> Option<u32> {
         self.hold

@@ -9,7 +9,7 @@
 use crate::det::Det;
 use crate::{Args, Setup};
 use anyhow::{bail, Context, Result};
-use buram_core::{Plan, SceneCutDetector, Tracker, TrackerConfig};
+use buram_core::{Plan, PlanTrack, SceneCutDetector, Tracker, TrackerConfig};
 use indicatif::{ProgressBar, ProgressStyle};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -141,7 +141,7 @@ fn spawn_scan_decoder(input: &Path, dw: u32, dh: u32, pix: &str) -> Result<Child
         .context("failed to start ffmpeg")
 }
 
-fn scan(args: &Args, setup: &Setup, info: &Info) -> Result<Plan> {
+fn scan(args: &Args, setup: &Setup, info: &Info) -> Result<(usize, Vec<PlanTrack>)> {
     let probe_det = setup.detect.build()?;
     let (dw, dh) = probe_det.detect_size(info.w, info.h);
     let (pix, bpp) = probe_det.scan_format();
@@ -238,7 +238,8 @@ fn scan(args: &Args, setup: &Setup, info: &Info) -> Result<Plan> {
     if !st.success() {
         bail!("ffmpeg (scan pass) failed: {st}");
     }
-    Ok(tracker.finish())
+    let n = tracker.frames() as usize;
+    Ok((n, tracker.finish_tracks()))
 }
 
 fn tracker_config(args: &Args, setup: &Setup, info: &Info, stride: u32) -> TrackerConfig {
@@ -273,7 +274,23 @@ pub fn run(args: &Args, setup: &Setup, out: &Path) -> Result<()> {
             info.w, info.h, info.fps_f, info.frames
         );
     }
-    let plan = scan(args, setup, &info)?;
+    let (n, tracks) = match args.tracks() {
+        Some(p) => {
+            let (t, n) = crate::tracks_io::read(p, info.w, info.h)?;
+            if !args.quiet() {
+                eprintln!("using {} tracks from {}", t.len(), p.display());
+            }
+            (n as usize, t)
+        }
+        None => scan(args, setup, &info)?,
+    };
+    if let Some(p) = args.export_tracks() {
+        crate::tracks_io::write(p, info.w, info.h, info.fps_f, n, &tracks)?;
+        if !args.quiet() {
+            eprintln!("{} tracks written to {}", tracks.len(), p.display());
+        }
+    }
+    let plan = Plan::from_tracks(n, &tracks);
     if args.list() {
         for i in 0..plan.frames() {
             for b in plan.frame(i) {

@@ -155,7 +155,104 @@ pub struct Plan {
     boxes: Vec<FaceBox>,
 }
 
+/// One accepted face track: the box to censor on every frame it covers (sorted, one per frame).
+#[derive(Clone, Debug)]
+pub struct PlanTrack {
+    pub id: u32,
+    pub items: Vec<(u32, FaceBox)>,
+}
+
+impl PlanTrack {
+    /// Compress to keyframes `(frame, x, y, w, h)`: a frame is dropped when linear interpolation
+    /// between its neighbours reproduces its box within `tol` × box size.
+    pub fn to_keyframes(&self, tol: f32) -> Vec<[f32; 5]> {
+        let it = &self.items;
+        let mut keys: Vec<usize> = Vec::new();
+        if it.is_empty() {
+            return Vec::new();
+        }
+        keys.push(0);
+        let mut i = 0;
+        while i + 1 < it.len() {
+            // extend the segment from `i` as far as every in-between box stays within tolerance
+            let mut j = i + 1;
+            while j + 1 < it.len() && it[j + 1].0 == it[j].0 + 1 && Self::fits(it, i, j + 1, tol) {
+                j += 1;
+            }
+            keys.push(j);
+            i = j;
+        }
+        keys.into_iter()
+            .map(|k| {
+                let (f, b) = it[k];
+                [f as f32, b.x, b.y, b.w, b.h]
+            })
+            .collect()
+    }
+
+    fn fits(it: &[(u32, FaceBox)], a: usize, b: usize, tol: f32) -> bool {
+        let (fa, ba) = it[a];
+        let (fb, bb) = it[b];
+        if fb - fa != (b - a) as u32 {
+            return false; // a hole in the frames: not one segment
+        }
+        (a + 1..b).all(|k| {
+            let (f, bx) = it[k];
+            let l = lerp(&ba, &bb, (f - fa) as f32 / (fb - fa) as f32);
+            let s = bx.w.max(bx.h) * tol;
+            (l.x - bx.x).abs() <= s
+                && (l.y - bx.y).abs() <= s
+                && (l.w - bx.w).abs() <= s
+                && (l.h - bx.h).abs() <= s
+        })
+    }
+
+    /// Rebuild a track from keyframes `(frame, x, y, w, h)`; boxes between keys are interpolated,
+    /// nothing is held outside the first/last key (add keys to extend). Keys need not be sorted.
+    pub fn from_keyframes(id: u32, keys: &[[f32; 5]]) -> PlanTrack {
+        let mut k: Vec<(u32, FaceBox)> = keys
+            .iter()
+            .filter(|v| v[0] >= 0.0)
+            .map(|v| (v[0] as u32, FaceBox::new(v[1], v[2], v[3], v[4], 100.0)))
+            .collect();
+        k.sort_by_key(|(f, _)| *f);
+        k.dedup_by_key(|(f, _)| *f);
+        let mut items = Vec::new();
+        for w in k.windows(2) {
+            let ((fa, a), (fb, b)) = (w[0], w[1]);
+            for f in fa..fb {
+                items.push((f, lerp(&a, &b, (f - fa) as f32 / (fb - fa) as f32)));
+            }
+        }
+        if let Some(&(f, b)) = k.last() {
+            items.push((f, b));
+        }
+        PlanTrack { id, items }
+    }
+}
+
 impl Plan {
+    /// Build the per-frame plan from tracks (e.g. after a manual review). Frames >= `n` are dropped.
+    pub fn from_tracks(n: usize, tracks: &[PlanTrack]) -> Plan {
+        let mut items: Vec<(u32, FaceBox)> = tracks
+            .iter()
+            .flat_map(|t| t.items.iter().copied())
+            .filter(|(f, _)| (*f as usize) < n)
+            .collect();
+        items.sort_by_key(|(f, _)| *f);
+        let mut offsets = Vec::with_capacity(n + 1);
+        let mut boxes = Vec::with_capacity(items.len());
+        let mut it = items.into_iter().peekable();
+        for f in 0..n as u32 {
+            offsets.push(boxes.len() as u32);
+            while let Some((_, b)) = it.next_if(|(fi, _)| *fi == f) {
+                boxes.push(b);
+            }
+        }
+        offsets.push(boxes.len() as u32);
+        Plan { offsets, boxes }
+    }
+
     pub fn frames(&self) -> usize {
         self.offsets.len().saturating_sub(1)
     }
@@ -352,6 +449,13 @@ impl Tracker {
     /// Nothing is ever interpolated or held across a scene cut.
     pub fn finish(self) -> Plan {
         let n = self.frame;
+        let tracks = self.finish_tracks();
+        Plan::from_tracks(n as usize, &tracks)
+    }
+
+    /// Like [`Tracker::finish`] but keeps the accepted tracks apart (for export / manual review).
+    pub fn finish_tracks(self) -> Vec<PlanTrack> {
+        let n = self.frame;
         let cfg = &self.cfg;
         let nscenes = self.cuts.len() + 1;
         // per scene: number of frames with at least one strong, non-giant detection
@@ -377,8 +481,9 @@ impl Tracker {
             .map(|&c| c >= cfg.scene_min_frames)
             .collect();
 
-        let mut items: Vec<(u32, FaceBox)> = Vec::new();
+        let mut out: Vec<PlanTrack> = Vec::new();
         for t in &self.tracks {
+            let mut items: Vec<(u32, FaceBox)> = Vec::new();
             let mut ws: Vec<f32> = t.obs.iter().map(|(_, b)| b.w).collect();
             ws.sort_by(|a, b| a.total_cmp(b));
             let med_w = ws[ws.len() / 2];
@@ -422,21 +527,17 @@ impl Tracker {
             for f in fl + 1..(fl + 1 + cfg.hold_after).min(s1) {
                 items.push((f, bl));
             }
-        }
-        items.retain(|(f, _)| *f < n);
-        items.sort_by_key(|(f, _)| *f);
-        // CSR
-        let mut offsets = Vec::with_capacity(n as usize + 1);
-        let mut boxes = Vec::with_capacity(items.len());
-        let mut it = items.into_iter().peekable();
-        for f in 0..n {
-            offsets.push(boxes.len() as u32);
-            while let Some((_, b)) = it.next_if(|(fi, _)| *fi == f) {
-                boxes.push(b);
+            items.retain(|(f, _)| *f < n);
+            items.sort_by_key(|(f, _)| *f);
+            items.dedup_by_key(|(f, _)| *f);
+            if !items.is_empty() {
+                out.push(PlanTrack {
+                    id: out.len() as u32,
+                    items,
+                });
             }
         }
-        offsets.push(boxes.len() as u32);
-        Plan { offsets, boxes }
+        out
     }
 }
 
@@ -605,6 +706,35 @@ mod tests {
         assert!(out[8].is_empty());
         // predicted ahead using velocity (3px/frame)
         assert!(out[5][0].x > out[3][0].x + 3.0);
+    }
+
+    #[test]
+    fn keyframes_round_trip() {
+        let mut frames = vec![vec![]; 30];
+        for (f, fr) in frames.iter_mut().enumerate().take(20) {
+            *fr = vec![fb(10.0 + 2.0 * f as f32, 50.0, 40.0, 99.0)];
+        }
+        let mut t = Tracker::new(cfg());
+        for f in &frames {
+            t.push(f);
+        }
+        let tracks = t.finish_tracks();
+        assert_eq!(tracks.len(), 1);
+        let keys = tracks[0].to_keyframes(0.02);
+        assert!(
+            keys.len() <= 4,
+            "constant motion compresses: {}",
+            keys.len()
+        );
+        let back = PlanTrack::from_keyframes(0, &keys);
+        assert_eq!(back.items.len(), tracks[0].items.len());
+        for ((fa, a), (fb2, b)) in back.items.iter().zip(&tracks[0].items) {
+            assert_eq!(fa, fb2);
+            assert!((a.x - b.x).abs() < 1.0 && (a.w - b.w).abs() < 1.0);
+        }
+        let plan = Plan::from_tracks(30, &[back]);
+        assert_eq!(plan.frame(5).len(), 1);
+        assert!(plan.frame(29).is_empty());
     }
 
     #[test]
