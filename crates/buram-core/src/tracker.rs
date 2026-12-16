@@ -36,6 +36,23 @@ pub struct TrackerConfig {
     /// Association accepts when `centre_distance / size` is below this, or IoU above `match_iou`.
     pub match_dist: f32,
     pub match_iou: f32,
+    /// Multi-scale mode (accurate detector): accept tracks by cross-scale agreement and by
+    /// whether their *scene* really contains faces (see [`Tracker::finish`]).
+    pub scene_gate: bool,
+    /// A detection is "strong" when `agree >= strong_agree` and `score >= strong_multi_score`.
+    pub strong_agree: u8,
+    pub strong_multi_score: f32,
+    /// In a face scene a non-strong track is kept if it has a hit with `agree >= 1` and at least
+    /// this score (another scale confirms it)...
+    pub loose_agree_score: f32,
+    /// ...or any single hit with at least this score.
+    pub loose_score: f32,
+    /// A scene needs this many frames with a strong detection to count as a "face scene".
+    pub scene_min_frames: u32,
+    /// Shorter frame side in px; 0 disables the size rule below.
+    pub frame_min_dim: f32,
+    /// Boxes wider than this fraction of `frame_min_dim` are almost never faces (walls, food, floors).
+    pub big_frac: f32,
 }
 
 impl Default for TrackerConfig {
@@ -49,12 +66,47 @@ impl Default for TrackerConfig {
             max_size_ratio: 1.6,
             match_dist: 0.6,
             match_iou: 0.2,
+            scene_gate: false,
+            strong_agree: 2,
+            strong_multi_score: 70.0,
+            loose_agree_score: 35.0,
+            loose_score: 65.0,
+            scene_min_frames: 12,
+            frame_min_dim: 0.0,
+            big_frac: 0.9,
         }
+    }
+}
+
+impl TrackerConfig {
+    /// Settings for the multi-scale accurate detector ([`crate::MultiYuNet`]).
+    /// `stride` = frames between detections; `min_dim` = shorter frame side in px.
+    pub fn accurate(fps: f32, stride: u32, min_dim: u32) -> Self {
+        Self {
+            max_gap: 20 + stride,
+            hold_before: 12,
+            hold_after: 12,
+            min_hits: 1,
+            match_dist: 1.0,
+            scene_gate: true,
+            frame_min_dim: min_dim as f32,
+            ..Self::default()
+        }
+        .with_fps(fps)
+    }
+
+    fn with_fps(mut self, fps: f32) -> Self {
+        // keep holds around 0.4 s at any frame rate
+        let h = (fps * 0.4).round().clamp(6.0, 30.0) as u32;
+        self.hold_before = h;
+        self.hold_after = h;
+        self
     }
 }
 
 #[derive(Clone, Debug)]
 struct Track {
+    scene: u32,
     obs: Vec<(u32, FaceBox)>,
     best_score: f32,
     /// Per-frame velocity of the centre (px/frame), damped.
@@ -78,6 +130,8 @@ pub struct Tracker {
     cfg: TrackerConfig,
     tracks: Vec<Track>,
     frame: u32,
+    /// Frame indices that start a new scene. Tracks never cross them.
+    cuts: Vec<u32>,
 }
 
 /// Final per-frame boxes (CSR layout: no per-frame allocations).
@@ -111,6 +165,16 @@ impl Tracker {
             cfg,
             tracks: Vec::new(),
             frame: 0,
+            cuts: Vec::new(),
+        }
+    }
+
+    /// Declare that the *next* pushed frame starts a new scene (hard cut). Tracks are not carried
+    /// across it: nothing is interpolated or held over a cut (that would paint a random wall
+    /// and delay protection of the new faces).
+    pub fn mark_cut(&mut self) {
+        if self.frame > 0 && self.cuts.last() != Some(&self.frame) {
+            self.cuts.push(self.frame);
         }
     }
 
@@ -125,12 +189,13 @@ impl Tracker {
         let f = self.frame;
         self.frame += 1;
         let cfg = &self.cfg;
+        let scene = self.cuts.len() as u32;
 
         // candidate pairs (cost, track, det)
         let mut pairs: Vec<(f32, usize, usize)> = Vec::new();
         for (ti, t) in self.tracks.iter().enumerate() {
             let (lf, last) = t.last();
-            if f - lf > cfg.max_gap + 1 {
+            if t.scene != scene || f - lf > cfg.max_gap + 1 {
                 continue;
             }
             let pred = t.predict(f);
@@ -174,6 +239,7 @@ impl Tracker {
         for (di, d) in dets.iter().enumerate() {
             if !d_used[di] {
                 self.tracks.push(Track {
+                    scene,
                     obs: vec![(f, *d)],
                     best_score: d.score,
                     vx: 0.0,
@@ -184,7 +250,7 @@ impl Tracker {
 
         // Causal output.
         let mut out = Vec::new();
-        for t in &self.tracks {
+        for t in self.tracks.iter().filter(|t| t.scene == scene) {
             let (lf, last) = t.last();
             if lf == f {
                 if self.confirmed(t, true) {
@@ -206,22 +272,95 @@ impl Tracker {
             || t.best_score >= self.cfg.strong_score
     }
 
+    /// `[start, end)` frame range of scene `sc`.
+    fn scene_bounds(&self, sc: u32, n: u32) -> (u32, u32) {
+        let start = if sc == 0 {
+            0
+        } else {
+            self.cuts[sc as usize - 1]
+        };
+        let end = self.cuts.get(sc as usize).copied().unwrap_or(n);
+        (start, end)
+    }
+
+    /// Decide which tracks are real faces.
+    ///
+    /// Plain mode (PICO): `min_hits` observations or one strong score.
+    ///
+    /// Gated mode (multi-scale YuNet): a track is kept when
+    /// * it contains a *strong* hit (several scales agree and a high score), or
+    /// * its scene is a "face scene" (enough frames with strong hits) and it has a loose hit.
+    ///
+    /// Giant boxes (> `big_frac` of the frame width) are only kept with a very confident hit:
+    /// walls, floors and bowls of food are the typical giant false positives.
+    fn accepted(&self, t: &Track, med_w: f32, face_scene: &[bool]) -> bool {
+        let cfg = &self.cfg;
+        if !cfg.scene_gate {
+            return t.obs.len() as u32 >= cfg.min_hits || t.best_score >= cfg.strong_score;
+        }
+        let strong = |b: &FaceBox| b.agree >= cfg.strong_agree && b.score >= cfg.strong_multi_score;
+        let ns = t.obs.iter().filter(|(_, b)| strong(b)).count();
+        if cfg.frame_min_dim > 0.0 && med_w > cfg.big_frac * cfg.frame_min_dim {
+            return t
+                .obs
+                .iter()
+                .any(|(_, b)| b.agree >= cfg.strong_agree && b.score >= 85.0);
+        }
+        let scene_ok = face_scene.get(t.scene as usize).copied().unwrap_or(false);
+        if !scene_ok && ns < 3 {
+            return false;
+        }
+        ns >= 1
+            || t.obs.iter().any(|(_, b)| {
+                (b.agree >= 1 && b.score >= cfg.loose_agree_score) || b.score >= cfg.loose_score
+            })
+    }
+
     /// Finish and build the full-hindsight plan (interpolation, hold before/after).
+    /// Nothing is ever interpolated or held across a scene cut.
     pub fn finish(self) -> Plan {
         let n = self.frame;
         let cfg = &self.cfg;
+        let nscenes = self.cuts.len() + 1;
+        // per scene: number of frames with at least one strong, non-giant detection
+        let mut strong_frames = vec![0u32; nscenes];
+        if cfg.scene_gate {
+            let mut seen: Vec<(u32, u32)> = Vec::new(); // (scene, frame)
+            for t in &self.tracks {
+                for (f, b) in &t.obs {
+                    let giant = cfg.frame_min_dim > 0.0 && b.w > cfg.big_frac * cfg.frame_min_dim;
+                    if b.agree >= cfg.strong_agree && b.score >= cfg.strong_multi_score && !giant {
+                        seen.push((t.scene, *f));
+                    }
+                }
+            }
+            seen.sort_unstable();
+            seen.dedup();
+            for (sc, _) in seen {
+                strong_frames[sc as usize] += 1;
+            }
+        }
+        let face_scene: Vec<bool> = strong_frames
+            .iter()
+            .map(|&c| c >= cfg.scene_min_frames)
+            .collect();
+
         let mut items: Vec<(u32, FaceBox)> = Vec::new();
         for t in &self.tracks {
-            if (t.obs.len() as u32) < cfg.min_hits && t.best_score < cfg.strong_score {
+            let mut ws: Vec<f32> = t.obs.iter().map(|(_, b)| b.w).collect();
+            ws.sort_by(|a, b| a.total_cmp(b));
+            let med_w = ws[ws.len() / 2];
+            if !self.accepted(t, med_w, &face_scene) {
                 continue;
             }
             let obs = reject_size_outliers(&t.obs, cfg.max_size_ratio);
             if obs.is_empty() {
                 continue;
             }
+            let (s0, s1) = self.scene_bounds(t.scene, n);
             // before
             let (f0, b0) = obs[0];
-            for f in f0.saturating_sub(cfg.hold_before)..f0 {
+            for f in f0.saturating_sub(cfg.hold_before).max(s0)..f0 {
                 items.push((f, b0));
             }
             for pair in obs.windows(2) {
@@ -248,7 +387,7 @@ impl Tracker {
             }
             let (fl, bl) = *obs.last().unwrap();
             items.push((fl, bl));
-            for f in fl + 1..(fl + 1 + cfg.hold_after).min(n) {
+            for f in fl + 1..(fl + 1 + cfg.hold_after).min(s1) {
                 items.push((f, bl));
             }
         }
@@ -276,6 +415,7 @@ fn lerp(a: &FaceBox, b: &FaceBox, u: f32) -> FaceBox {
     let cx = a.cx() * (1.0 - u) + b.cx() * u;
     let cy = a.cy() * (1.0 - u) + b.cy() * u;
     FaceBox::new(cx - w * 0.5, cy - h * 0.5, w, h, a.score.min(b.score))
+        .with_agree(a.agree.min(b.agree))
 }
 
 /// Drop observations whose size deviates from the track's median size by more than `ratio`.

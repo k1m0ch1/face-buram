@@ -1,37 +1,56 @@
-//! Detector selection: embedded PICO (default) or the optional YuNet ONNX model.
+//! Detector selection: multi-scale YuNet (default, embedded model), single-scale YuNet, or PICO.
 use anyhow::{Context, Result};
-use buram_core::{DetectParams, FaceBox, PicoDetector, YuNet};
+use buram_core::{DetectParams, FaceBox, MultiYuNet, PicoDetector, YuNet};
 use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// Multi-scale YuNet with cross-scale agreement (default; model embedded in the binary).
+    Accurate,
+    /// Single-scale YuNet.
+    Yunet,
+    /// Embedded PICO cascade: fastest, weakest.
+    Pico,
+}
 
 #[derive(Clone)]
 pub struct DetSpec {
+    pub kind: Kind,
     pub pico: DetectParams,
-    /// `Some` = use YuNet with these model bytes.
-    pub yunet: Option<std::sync::Arc<Vec<u8>>>,
+    /// YuNet model bytes (Accurate / Yunet).
+    pub model: Option<Arc<Vec<u8>>>,
     pub yunet_score: f32,
     pub min_face: f32,
+    /// Scales for `Accurate` (long side, px).
+    pub scales: Vec<u32>,
 }
 
 impl DetSpec {
-    pub fn load_model(path: &Option<PathBuf>) -> Result<std::sync::Arc<Vec<u8>>> {
-        let p = path.as_ref().context(
-            "--detector yunet needs --model <face_detection_yunet_2023mar.onnx> (see README)",
-        )?;
-        Ok(std::sync::Arc::new(
-            std::fs::read(p).with_context(|| format!("read {}", p.display()))?,
-        ))
+    pub fn load_model(path: &Option<PathBuf>) -> Result<Arc<Vec<u8>>> {
+        match path {
+            Some(p) => Ok(Arc::new(
+                std::fs::read(p).with_context(|| format!("read {}", p.display()))?,
+            )),
+            None => Ok(Arc::new(buram_core::yunet::embedded_model().to_vec())),
+        }
     }
 
     pub fn build(&self) -> Result<Det> {
-        Ok(match &self.yunet {
-            Some(bytes) => {
+        Ok(match (self.kind, &self.model) {
+            (Kind::Accurate, Some(bytes)) => {
+                let mut m = MultiYuNet::load(bytes)?;
+                m.scales = self.scales.clone();
+                Det::Multi(Box::new(m))
+            }
+            (Kind::Yunet, Some(bytes)) => {
                 let mut y = YuNet::load(bytes)?;
                 y.params.score = self.yunet_score;
                 y.params.min_face = self.min_face.min(20.0);
-                y.params.input_side = self.pico.max_side.clamp(320, 960);
+                y.params.input_side = self.pico.max_side.clamp(320, 1920);
                 Det::Yunet(Box::new(y))
             }
-            None => Det::Pico(Box::new(PicoDetector::with_params(self.pico.clone()))),
+            _ => Det::Pico(Box::new(PicoDetector::with_params(self.pico.clone()))),
         })
     }
 }
@@ -39,6 +58,7 @@ impl DetSpec {
 pub enum Det {
     Pico(Box<PicoDetector>),
     Yunet(Box<YuNet>),
+    Multi(Box<MultiYuNet>),
 }
 
 impl Det {
@@ -47,6 +67,7 @@ impl Det {
         match self {
             Det::Pico(p) => p.detect_size(w, h),
             Det::Yunet(y) => y.detect_size(w, h),
+            Det::Multi(_) => (w, h), // scales internally from the full frame
         }
     }
 
@@ -54,7 +75,7 @@ impl Det {
     pub fn scan_format(&self) -> (&'static str, usize) {
         match self {
             Det::Pico(_) => ("gray", 1),
-            Det::Yunet(_) => ("rgba", 4),
+            Det::Yunet(_) | Det::Multi(_) => ("rgba", 4),
         }
     }
 
@@ -63,14 +84,18 @@ impl Det {
         match self {
             Det::Pico(p) => p.detect_gray(buf, w, h, sw, sh),
             Det::Yunet(y) => y.detect_rgba_scaled(buf, w, h, sw, sh).unwrap_or_default(),
+            Det::Multi(m) => m.detect_rgba(buf, w, h).unwrap_or_default(),
         }
     }
 
-    /// Detect on a full-size RGBA image.
+    /// Detect on a full-size RGBA still image.
     pub fn detect_full(&mut self, rgba: &[u8], w: u32, h: u32) -> Vec<FaceBox> {
         match self {
             Det::Pico(p) => p.detect_rgba(rgba, w, h),
             Det::Yunet(y) => y.detect_rgba(rgba, w, h).unwrap_or_default(),
+            Det::Multi(m) => {
+                MultiYuNet::filter_still(m.detect_rgba(rgba, w, h).unwrap_or_default(), w, h)
+            }
         }
     }
 }

@@ -9,7 +9,7 @@
 use crate::det::Det;
 use crate::{Args, Setup};
 use anyhow::{bail, Context, Result};
-use buram_core::{Plan, Tracker, TrackerConfig};
+use buram_core::{Plan, SceneCutDetector, Tracker, TrackerConfig};
 use indicatif::{ProgressBar, ProgressStyle};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -147,19 +147,15 @@ fn scan(args: &Args, setup: &Setup, info: &Info) -> Result<Plan> {
     let (pix, bpp) = probe_det.scan_format();
     let fsize = (dw * dh) as usize * bpp;
     let threads = args.threads();
-    let stride = args.stride() as u64;
+    let stride = args.stride(setup.detect.kind) as u64;
 
     let mut child = spawn_scan_decoder(args.input(), dw, dh, pix)?;
     let mut stdout = child.stdout.take().unwrap();
     let mut detectors: Vec<Det> = (0..threads)
         .map(|_| setup.detect.build())
         .collect::<Result<_>>()?;
-    let mut tracker = Tracker::new(TrackerConfig {
-        hold_before: args.hold(),
-        hold_after: args.hold(),
-        max_gap: (info.fps_f * 1.5).ceil() as u32 + stride as u32,
-        ..Default::default()
-    });
+    let mut tracker = Tracker::new(tracker_config(args, setup, info, stride as u32));
+    let mut cuts = SceneCutDetector::default();
     // Batch buffers are reused for the whole video.
     let batch_len = threads * 2;
     let mut bufs: Vec<Vec<u8>> = (0..batch_len).map(|_| vec![0u8; fsize]).collect();
@@ -168,8 +164,8 @@ fn scan(args: &Args, setup: &Setup, info: &Info) -> Result<Plan> {
     let mut idx: u64 = 0;
     let mut eof = false;
     while !eof {
-        // fill a batch: `kinds[i]` tells whether decoded frame i was kept for detection
-        let mut kinds: Vec<bool> = Vec::new();
+        // fill a batch: `kinds[i]` = (kept for detection, starts a new scene)
+        let mut kinds: Vec<(bool, bool)> = Vec::new();
         let mut kept = 0usize;
         while kept < batch_len {
             let detect_this = idx % stride == 0;
@@ -182,10 +178,15 @@ fn scan(args: &Args, setup: &Setup, info: &Info) -> Result<Plan> {
                 eof = true;
                 break;
             }
+            let cut = if bpp == 1 {
+                cuts.push_gray(buf, dw, dh)
+            } else {
+                cuts.push_rgba(buf, dw, dh)
+            };
             if detect_this {
                 kept += 1;
             }
-            kinds.push(detect_this);
+            kinds.push((detect_this, cut));
             idx += 1;
         }
         let slots: Vec<usize> = (0..kept).collect();
@@ -211,7 +212,10 @@ fn scan(args: &Args, setup: &Setup, info: &Info) -> Result<Plan> {
         }
         // push to the tracker in order; skipped frames get an empty detection list
         let mut ri = 0;
-        for &detected in &kinds {
+        for &(detected, cut) in &kinds {
+            if cut {
+                tracker.mark_cut();
+            }
             if detected {
                 tracker.push(&results[ri]);
                 ri += 1;
@@ -228,6 +232,24 @@ fn scan(args: &Args, setup: &Setup, info: &Info) -> Result<Plan> {
         bail!("ffmpeg (scan pass) failed: {st}");
     }
     Ok(tracker.finish())
+}
+
+fn tracker_config(args: &Args, setup: &Setup, info: &Info, stride: u32) -> TrackerConfig {
+    if setup.detect.kind == crate::det::Kind::Accurate {
+        let mut c = TrackerConfig::accurate(info.fps_f as f32, stride, info.w.min(info.h));
+        if let Some(h) = args.hold() {
+            c.hold_before = h;
+            c.hold_after = h;
+        }
+        return c;
+    }
+    let hold = args.hold().unwrap_or(12);
+    TrackerConfig {
+        hold_before: hold,
+        hold_after: hold,
+        max_gap: (info.fps_f * 1.5).ceil() as u32 + stride,
+        ..Default::default()
+    }
 }
 
 fn partial_path(out: &Path) -> PathBuf {

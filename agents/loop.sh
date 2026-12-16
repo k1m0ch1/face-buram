@@ -11,7 +11,7 @@ run_agent () { # name model promptfile
   local name=$1 model=$2 prompt=$3 log=".agent-logs/$(date +%H%M%S)-$1.jsonl"
   echo "[$(date +%T)] >>> $name ($model) log=$log"
   # json mode streams every tool call/message live -> log grows continuously (heartbeat for watchers)
-  timeout "${AGENT_TIMEOUT:-5400}" pi -p --mode json --provider lawak --model "$model" --thinking high --no-session      "$(cat "$prompt")" > "$log" 2>&1
+  timeout "${AGENT_TIMEOUT:-14400}" pi -p --mode json --provider lawak --model "$model" --thinking high --no-session      "$(cat "$prompt")" > "$log" 2>&1
   local rc=$?
   echo "[$(date +%T)] <<< $name done (exit $rc)"
   python agents/lastmsg.py "$log" | tail -15

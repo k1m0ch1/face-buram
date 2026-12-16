@@ -46,10 +46,11 @@ pub struct Args {
     /// Smallest face to look for, in source pixels
     #[arg(long, default_value_t = 24.0)]
     min_face: f32,
-    /// Face detector: `pico` (embedded, no download) or `yunet` (more accurate; needs --model)
-    #[arg(long, default_value = "pico")]
+    /// Face detector: `accurate` (default: multi-scale YuNet, model embedded, ~1 s/frame/core),
+    /// `yunet` (single scale, faster, misses small/turned faces) or `pico` (fastest, weakest)
+    #[arg(long, default_value = "accurate")]
     detector: String,
-    /// Path to face_detection_yunet_2023mar.onnx (OpenCV zoo, MIT) for --detector yunet
+    /// Use this YuNet .onnx instead of the embedded one (--detector accurate|yunet)
     #[arg(long)]
     model: Option<PathBuf>,
     /// Detector cluster-score threshold. Lower = more sensitive (safer, more false positives)
@@ -58,12 +59,13 @@ pub struct Args {
     /// Detection runs on a copy whose longer side is at most this many px (0 = full size)
     #[arg(long)]
     detect_size: Option<u32>,
-    /// Video: run the detector every N frames (the tracker interpolates in between)
-    #[arg(long, default_value_t = 2)]
-    stride: u32,
-    /// Video: frames held before/after a face is seen (flash protection)
-    #[arg(long, default_value_t = 12)]
-    hold: u32,
+    /// Video: run the detector every N frames, the tracker interpolates in between
+    /// (default 1 for `accurate`, 2 otherwise; higher is faster but leaks more)
+    #[arg(long)]
+    stride: Option<u32>,
+    /// Video: frames held before/after a face is seen (flash protection; default ~0.4 s)
+    #[arg(long)]
+    hold: Option<u32>,
     /// Video: x264/x265/... encoder passed to ffmpeg
     #[arg(long, default_value = "libx264")]
     encoder: String,
@@ -138,18 +140,22 @@ fn build_setup(a: &Args, is_video: bool) -> Result<Setup> {
     let mut seed = [0u8; 32];
     getrandom::fill(&mut seed).map_err(|e| anyhow::anyhow!("no OS randomness: {e}"))?;
     let d = DetectParams::default();
-    let yunet = match a.detector.as_str() {
-        "pico" => None,
-        "yunet" => Some(det::DetSpec::load_model(&a.model)?),
-        o => bail!("unknown detector '{o}' (pico | yunet)"),
+    let (kind, model) = match a.detector.as_str() {
+        "pico" => (det::Kind::Pico, None),
+        "yunet" => (det::Kind::Yunet, Some(det::DetSpec::load_model(&a.model)?)),
+        "accurate" => (
+            det::Kind::Accurate,
+            Some(det::DetSpec::load_model(&a.model)?),
+        ),
+        o => bail!("unknown detector '{o}' (accurate | yunet | pico)"),
     };
     // PICO threshold (cluster score ~4..12) mapped onto YuNet's 0..1 score
     let yunet_score = (0.65 - (a.min_score - 4.0) * 0.0375).clamp(0.3, 0.75);
-    let default_side = match (yunet.is_some(), is_video) {
-        (true, true) => 480,
-        (true, false) => 640,
-        (false, true) => 800,
-        (false, false) => d.max_side,
+    let default_side = match (kind, is_video) {
+        (det::Kind::Yunet, true) => 960,
+        (det::Kind::Yunet, false) => 960,
+        (_, true) => 800,
+        (_, false) => d.max_side,
     };
     Ok(Setup {
         detect: det::DetSpec {
@@ -159,7 +165,9 @@ fn build_setup(a: &Args, is_video: bool) -> Result<Setup> {
                 max_side: a.detect_size.unwrap_or(default_side),
                 ..d
             },
-            yunet,
+            kind,
+            model,
+            scales: buram_core::yunet::DEFAULT_SCALES.to_vec(),
             yunet_score,
             min_face: a.min_face,
         },
@@ -229,10 +237,12 @@ impl Args {
     pub fn quiet(&self) -> bool {
         self.quiet
     }
-    pub fn stride(&self) -> u32 {
-        self.stride.max(1)
+    pub fn stride(&self, kind: det::Kind) -> u32 {
+        self.stride
+            .unwrap_or(if kind == det::Kind::Accurate { 1 } else { 2 })
+            .max(1)
     }
-    pub fn hold(&self) -> u32 {
+    pub fn hold(&self) -> Option<u32> {
         self.hold
     }
     pub fn encoder(&self) -> &str {

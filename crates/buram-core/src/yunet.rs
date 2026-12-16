@@ -11,6 +11,12 @@
 use crate::geom::FaceBox;
 use crate::onnx::{Model, OnnxError, Runner};
 
+/// The YuNet model bytes embedded in the binary (CLI). Only with the `embedded-yunet` feature.
+#[cfg(feature = "embedded-yunet")]
+pub fn embedded_model() -> &'static [u8] {
+    include_bytes!("../models/yunet.onnx")
+}
+
 pub struct YuNet {
     model: Model,
     runner: Runner,
@@ -192,6 +198,96 @@ impl YuNet {
         }
         self.runner.recycle(out);
         Ok(nms(cands, self.params.nms_iou))
+    }
+}
+
+/// Scales (long side in px) used by the multi-scale "accurate" detector. Small faces need the big
+/// scale, large / close faces the small one; a real face fires at several scales at once.
+pub const DEFAULT_SCALES: [u32; 3] = [480, 960, 1920];
+
+/// Detections below this YuNet score (0..100) are never reported, even to the tracker.
+pub const MULTI_FLOOR: f32 = 25.0;
+
+/// Multi-scale YuNet: runs the net at several input sizes, tags every box with how many *other*
+/// scales found the same face (`FaceBox::agree`) and merges them. Agreement is the best cheap
+/// discriminator between faces and face-shaped clutter (food, wall sockets, hands): the
+/// tracker only *seeds* tracks from boxes that several scales agree on.
+pub struct MultiYuNet {
+    net: YuNet,
+    pub scales: Vec<u32>,
+    pub floor: f32,
+    pub merge_iou: f32,
+}
+
+impl MultiYuNet {
+    pub fn load(onnx: &[u8]) -> Result<Self, OnnxError> {
+        let mut net = YuNet::load(onnx)?;
+        net.params.score = MULTI_FLOOR / 100.0;
+        net.params.min_face = 12.0;
+        Ok(Self {
+            net,
+            scales: DEFAULT_SCALES.to_vec(),
+            floor: MULTI_FLOOR,
+            merge_iou: 0.4,
+        })
+    }
+
+    /// Keep only boxes worth censoring on a *still image* (no tracker to vote): several scales
+    /// agree, or one scale is very confident. Giant boxes (> 90 % of the short side) need
+    /// agreement too. `w`,`h` = image size.
+    pub fn filter_still(boxes: Vec<FaceBox>, w: u32, h: u32) -> Vec<FaceBox> {
+        let min_dim = w.min(h) as f32;
+        boxes
+            .into_iter()
+            .filter(|b| {
+                let ok = (b.agree >= 2 && b.score >= 40.0)
+                    || (b.agree >= 1 && b.score >= 50.0)
+                    || b.score >= 75.0;
+                ok && (b.w <= 0.9 * min_dim || b.agree >= 2)
+            })
+            .collect()
+    }
+
+    /// Detect on a full-size RGBA frame. Boxes are in source pixels, sorted best first
+    /// (more agreeing scales, then higher score).
+    pub fn detect_rgba(&mut self, rgba: &[u8], w: u32, h: u32) -> Result<Vec<FaceBox>, OnnxError> {
+        let mut per: Vec<Vec<FaceBox>> = Vec::with_capacity(self.scales.len());
+        for &side in &self.scales {
+            // scales larger than the frame add nothing but cost
+            if side > w.max(h) * 5 / 4 && !per.is_empty() {
+                per.push(Vec::new());
+                continue;
+            }
+            self.net.params.input_side = side;
+            per.push(self.net.detect_rgba(rgba, w, h)?);
+        }
+        let mut all: Vec<FaceBox> = Vec::new();
+        for (i, list) in per.iter().enumerate() {
+            for b in list {
+                if b.score < self.floor {
+                    continue;
+                }
+                let agree = per
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, other)| {
+                        *j != i
+                            && other
+                                .iter()
+                                .any(|o| o.score >= self.floor && o.iou(b) > 0.4)
+                    })
+                    .count();
+                all.push(b.with_agree(agree.min(255) as u8));
+            }
+        }
+        all.sort_by(|a, b| b.agree.cmp(&a.agree).then(b.score.total_cmp(&a.score)));
+        let mut keep: Vec<FaceBox> = Vec::new();
+        for b in all {
+            if keep.iter().all(|k| k.iou(&b) <= self.merge_iou) {
+                keep.push(b);
+            }
+        }
+        Ok(keep)
     }
 }
 

@@ -48,3 +48,8 @@ The Cloudflare account ID is not a secret (fine in wrangler.toml).
 - Strip metadata on output.
 
 When you finish the round, print a short summary of what you did and which issues you closed.
+
+## Checkpointing (important)
+You have a hard time limit per round. Commit + push working, green increments at least every ~30-40 minutes
+(e.g. "wip(core): tracker scene gating, recall 0.9x"), even if the finding isn't fully fixed yet. Uncommitted work is lost if you are stopped.
+Do not use `sleep` to wait for long jobs. Run them in the foreground with a timeout so you get the result as soon as it finishes.

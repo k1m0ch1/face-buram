@@ -517,6 +517,7 @@ mod tests {
         w: 40.0,
         h: 40.0,
         score: 1.0,
+        agree: 0,
     };
 
     /// Fixed background everywhere; inside the padded ellipse we paint a `face_seed`-dependent pattern.

@@ -12,7 +12,7 @@ name = "buram"
 path = "src/main.rs"
 
 [dependencies]
-buram-core.workspace = true
+buram-core = { workspace = true, features = ["embedded-yunet"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 getrandom = "0.3"

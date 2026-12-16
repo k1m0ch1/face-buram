@@ -9,11 +9,25 @@ pub struct FaceBox {
     pub h: f32,
     /// Detector confidence (cluster score). Tracker output carries the best score seen.
     pub score: f32,
+    /// Number of *other* detector scales that found the same face (multi-scale YuNet); 0 otherwise.
+    pub agree: u8,
 }
 
 impl FaceBox {
     pub fn new(x: f32, y: f32, w: f32, h: f32, score: f32) -> Self {
-        Self { x, y, w, h, score }
+        Self {
+            x,
+            y,
+            w,
+            h,
+            score,
+            agree: 0,
+        }
+    }
+
+    pub fn with_agree(mut self, agree: u8) -> Self {
+        self.agree = agree;
+        self
     }
 
     pub fn cx(&self) -> f32 {
@@ -38,6 +52,7 @@ impl FaceBox {
             w: nw,
             h: nh,
             score: self.score,
+            agree: self.agree,
         }
     }
 
