@@ -316,6 +316,14 @@ impl VideoTracker {
         Ok(to_flat(&t.push(&to_boxes6(boxes))))
     }
 
+    /// Finish into editable tracks (for a review step) instead of a frame plan.
+    pub fn finish_tracks(&mut self) -> Result<TrackSet, JsError> {
+        let t = self.inner.take().ok_or_else(|| err("tracker finished"))?;
+        Ok(TrackSet {
+            tracks: t.finish_tracks(),
+        })
+    }
+
     pub fn finish(&mut self) -> Result<FramePlan, JsError> {
         let t = self.inner.take().ok_or_else(|| err("tracker finished"))?;
         Ok(FramePlan { plan: t.finish() })
@@ -340,5 +348,65 @@ impl FramePlan {
     /// Flat boxes to censor on frame `i`.
     pub fn boxes_at(&self, i: usize) -> Vec<f32> {
         to_flat(self.plan.frame(i))
+    }
+}
+
+/// Accepted face tracks of a video, one box per covered frame each.
+#[wasm_bindgen]
+pub struct TrackSet {
+    tracks: Vec<buram_core::PlanTrack>,
+}
+
+#[wasm_bindgen]
+impl TrackSet {
+    pub fn count(&self) -> usize {
+        self.tracks.len()
+    }
+
+    /// `[first_frame, last_frame, boxes, best_score, widest_box]` of track `i`.
+    pub fn info(&self, i: usize) -> Vec<f32> {
+        let Some(t) = self.tracks.get(i) else {
+            return Vec::new();
+        };
+        let f0 = t.items.first().map_or(0, |x| x.0) as f32;
+        let f1 = t.items.last().map_or(0, |x| x.0) as f32;
+        let best = t.items.iter().map(|x| x.1.score).fold(0.0, f32::max);
+        let wide = t.items.iter().map(|x| x.1.w).fold(0.0, f32::max);
+        vec![f0, f1, t.items.len() as f32, best, wide]
+    }
+
+    /// Frame plan from the tracks not listed in `disabled`, plus manual regions
+    /// `extra = [first_frame, last_frame, x, y, w, h, ...]` (same box on every frame).
+    /// `frames` = total number of frames.
+    pub fn build_plan(&self, frames: usize, disabled: &[u32], extra: &[f32]) -> FramePlan {
+        let mut tracks: Vec<buram_core::PlanTrack> = self
+            .tracks
+            .iter()
+            .filter(|t| !disabled.contains(&t.id))
+            .cloned()
+            .collect();
+        for (k, e) in extra.chunks_exact(6).enumerate() {
+            let (f0, f1) = (e[0].max(0.0) as u32, e[1].max(0.0) as u32);
+            let b = FaceBox::new(e[2], e[3], e[4], e[5], 100.0);
+            tracks.push(buram_core::PlanTrack {
+                id: 1_000_000 + k as u32,
+                items: (f0..=f1).map(|f| (f, b)).collect(),
+            });
+        }
+        FramePlan {
+            plan: Plan::from_tracks(frames, &tracks),
+        }
+    }
+
+    /// `[frame, x, y, w, h]` per covered frame of track `i`.
+    pub fn items(&self, i: usize) -> Vec<f32> {
+        let mut v = Vec::new();
+        if let Some(t) = self.tracks.get(i) {
+            v.reserve(t.items.len() * 5);
+            for (f, b) in &t.items {
+                v.extend_from_slice(&[*f as f32, b.x, b.y, b.w, b.h]);
+            }
+        }
+        v
     }
 }

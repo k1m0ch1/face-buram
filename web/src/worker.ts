@@ -18,7 +18,7 @@ import {
   WebMOutputFormat,
   canEncodeVideo,
 } from "mediabunny";
-import type { FromWorker, Opts, Progress, ToWorker } from "./types";
+import type { FromWorker, Opts, Progress, ReviewTrack, ToWorker } from "./types";
 import type { DetIn, DetOut } from "./detect-worker";
 
 const post = (m: FromWorker, transfer: Transferable[] = []) =>
@@ -26,6 +26,7 @@ const post = (m: FromWorker, transfer: Transferable[] = []) =>
 
 let wasm: InitOutput;
 const canceled = new Set<number>();
+const reviewWaiters = new Map<number, (r: { off: number[]; extra: number[] }) => void>();
 
 class Canceled extends Error {}
 
@@ -272,6 +273,7 @@ async function processVideo(id: number, file: File, o: Opts) {
   const accurate = o.detector === "accurate";
   const eng = newEngine(o, sp.side, [...sp.scales]);
   let plan: import("./wasm/buram.js").FramePlan | null = null;
+  let trackSet: import("./wasm/buram.js").TrackSet | null = null;
   const stamps: number[] = [];
   let pool: DetPool | null = null;
   try {
@@ -328,7 +330,7 @@ async function processVideo(id: number, file: File, o: Opts) {
     }
     await drain(0);
     prog({ phase: "scan", done: idx, total: idx, faces });
-    plan = tracker.finish();
+    trackSet = tracker.finish_tracks();
     tracker.free();
     cuts.free();
     if (stamps.length === 0) throw new Error("The video has no decodable frames.");
@@ -337,6 +339,73 @@ async function processVideo(id: number, file: File, o: Opts) {
     throw e;
   } finally {
     pool?.close();
+  }
+
+  // ── review: let the user drop false tracks / add missed regions before the slow encode pass
+  {
+    const ts = trackSet!;
+    const infos: ReviewTrack[] = [];
+    const sink = new CanvasSink(track, { width: Math.min(W, 720), height: Math.round((Math.min(W, 720) * H) / W), fit: "fill", poolSize: 1 });
+    const THUMBS = 160;
+    for (let i = 0; i < ts.count(); i++) {
+      check();
+      const inf = ts.info(i);
+      const [f0, f1, , best, wide] = inf;
+      const items = ts.items(i);
+      // thumbnail from the track's middle observation
+      const mid = Math.floor(items.length / 10) * 5;
+      const [mf, bx, by, bw, bh] = [items[mid], items[mid + 1], items[mid + 2], items[mid + 3], items[mid + 4]];
+      let thumb: Blob | null = null;
+      if (infos.length < THUMBS) {
+        try {
+          const wc = await sink.getCanvas(stamps[Math.min(stamps.length - 1, mf)]);
+          if (wc) {
+            const sc = (wc.canvas as OffscreenCanvas).width / W;
+            const pad = Math.max(bw, bh) * 0.35;
+            const sx = Math.max(0, (bx - pad) * sc);
+            const sy = Math.max(0, (by - pad) * sc);
+            const sw = Math.max(8, (bw + 2 * pad) * sc);
+            const sh = Math.max(8, (bh + 2 * pad) * sc);
+            const oc = new OffscreenCanvas(96, 96);
+            oc.getContext("2d")!.drawImage(wc.canvas as OffscreenCanvas, sx, sy, sw, sh, 0, 0, 96, 96);
+            thumb = await oc.convertToBlob({ type: "image/jpeg", quality: 0.7 });
+          }
+        } catch {
+          thumb = null;
+        }
+      }
+      infos.push({ id: i, t0: stamps[Math.min(stamps.length - 1, f0)] ?? 0, t1: stamps[Math.min(stamps.length - 1, f1)] ?? 0, best, wide, thumb });
+      if (i % 4 === 0) prog({ phase: "review", done: i, total: ts.count() });
+    }
+    post({ type: "review", id, tracks: infos, fps, w: W, h: H, duration });
+    const decision = await new Promise<{ off: number[]; extra: number[] }>((resolve, reject) => {
+      reviewWaiters.set(id, resolve);
+      const t = setInterval(() => {
+        if (canceled.has(id)) {
+          clearInterval(t);
+          reviewWaiters.delete(id);
+          reject(new Canceled());
+        }
+      }, 150);
+      const orig = resolve;
+      reviewWaiters.set(id, (r) => {
+        clearInterval(t);
+        orig(r);
+      });
+    }).catch((e) => {
+      eng.free();
+      ts.free();
+      throw e;
+    });
+    // manual regions are given in seconds; convert to frame indexes
+    const extra: number[] = [];
+    for (let k = 0; k + 5 < decision.extra.length; k += 6) {
+      const a = nearestIndex(stamps, stamps.length, decision.extra[k]);
+      const b = nearestIndex(stamps, stamps.length, decision.extra[k + 1]);
+      extra.push(a, Math.max(a, b), decision.extra[k + 2], decision.extra[k + 3], decision.extra[k + 4], decision.extra[k + 5]);
+    }
+    plan = ts.build_plan(stamps.length, new Uint32Array(decision.off), new Float32Array(extra));
+    ts.free();
   }
 
   // ── pass 2: decode → censor in wasm → encode (audio copied when the container allows)
@@ -491,6 +560,11 @@ self.onmessage = async (ev: MessageEvent<ToWorker>) => {
   const m = ev.data;
   if (m.type === "cancel") {
     canceled.add(m.id);
+    return;
+  }
+  if (m.type === "review-done") {
+    reviewWaiters.get(m.id)?.({ off: m.off, extra: m.extra });
+    reviewWaiters.delete(m.id);
     return;
   }
   await ready;

@@ -26,11 +26,12 @@ export type ToWorker =
   | { type: "censor-image"; id: number; file: File; opts: Opts; boxes: number[]; outType: string }
   | { type: "video"; id: number; file: File; opts: Opts }
   | { type: "probe"; id: number; file: File }
+  | { type: "review-done"; id: number; off: number[]; extra: number[] }
   | { type: "cancel"; id: number }
   | { type: "cleanup" };
 
 export interface Progress {
-  phase: "prepare" | "scan" | "encode" | "finish";
+  phase: "prepare" | "scan" | "review" | "encode" | "finish";
   done: number;
   total: number;
   /** boxes found so far (scan phase) */
@@ -57,6 +58,19 @@ export type FromWorker =
       onDisk: boolean;
       codec: string;
     }
+  | { type: "review"; id: number; tracks: ReviewTrack[]; fps: number; w: number; h: number; duration: number }
   | { type: "probed"; id: number; ok: boolean; codec: string | null; w: number; h: number; duration: number; message?: string }
   | { type: "canceled"; id: number }
   | { type: "error"; id: number; message: string };
+
+/** A face track found by the scan, shown to the user for review before encoding. */
+export interface ReviewTrack {
+  id: number;
+  t0: number;
+  t1: number;
+  /** best detector score 0..100 */
+  best: number;
+  /** widest box in source px */
+  wide: number;
+  thumb: Blob | null;
+}

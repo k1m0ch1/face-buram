@@ -42,6 +42,7 @@
             <div class="steps" id="steps">
               <span data-step="prepare">Prepare</span>
               <span data-step="scan">Find faces</span>
+              <span data-step="review">Review</span>
               <span data-step="encode">Censor &amp; encode</span>
             </div>
             <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="bar">
@@ -74,6 +75,29 @@
             </div>
             <label class="sr-only" for="slider">Compare original and censored</label>
             <input id="slider" class="slider" type="range" min="0" max="100" value="50" />
+          </div>
+
+          <div id="reviewView" class="view review" hidden>
+            <h2>Check what will be covered</h2>
+            <p class="note" id="reviewSummary"></p>
+            <div class="video-wrap">
+              <video id="reviewVideo" controls playsinline muted preload="auto"></video>
+              <svg id="reviewOverlay" class="overlay review-overlay" hidden></svg>
+            </div>
+            <div class="seg-row">
+              <button id="addRegion" class="btn ghost" type="button">＋ Cover a missed face…</button>
+              <label class="note" id="regionLenRow" hidden>for
+                <select id="regionLen">
+                  <option value="2">2 seconds</option>
+                  <option value="5" selected>5 seconds</option>
+                  <option value="15">15 seconds</option>
+                  <option value="whole">the whole clip</option>
+                </select>
+              </label>
+              <span class="hint" id="regionHint" hidden>Pause the video on the face, then drag a box around it.</span>
+            </div>
+            <ul id="trackList" class="tracks"></ul>
+            <div class="run-row"><button id="reviewGo" class="btn primary" type="button">Looks good — censor the video</button></div>
           </div>
 
           <div id="srcView" class="view" hidden>

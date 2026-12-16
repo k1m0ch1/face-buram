@@ -1,5 +1,5 @@
 import "./style.css";
-import type { Detector, FromWorker, Mode, Opts, Progress, Speed, ToWorker } from "./types";
+import type { Detector, FromWorker, Mode, Opts, Progress, ReviewTrack, Speed, ToWorker } from "./types";
 import { INSECURE_MODES, SECURE_MODES } from "./types";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -204,7 +204,7 @@ function onProgress(p: Progress) {
     curPhase = p.phase;
     lastSample = { t: now, d: p.done };
     smooth = 0;
-    const order = ["prepare", "scan", "encode"];
+    const order = ["prepare", "scan", "review", "encode"];
     document.querySelectorAll<HTMLElement>("#steps span").forEach((s) => {
       const i = order.indexOf(s.dataset.step!);
       const c = order.indexOf(p.phase === "finish" ? "encode" : p.phase);
@@ -221,6 +221,11 @@ function onProgress(p: Progress) {
     $("etaText").textContent = "";
     $("rateText").textContent = "";
     setStatus("Finishing the file…");
+    return;
+  }
+  if (p.phase === "review") {
+    setBar(W_SCAN, false);
+    setStatus("Preparing the review…");
     return;
   }
   const frac = p.total > 0 ? Math.min(1, p.done / p.total) : 0;
@@ -296,6 +301,7 @@ function resetView() {
   $("actions").hidden = true;
   $("run").hidden = true;
   $("srcView").hidden = true;
+  $("reviewView").hidden = true;
   showProgress(false);
   setStatus("");
   $("saveNote").textContent = "";
@@ -648,6 +654,135 @@ $("cancel").addEventListener("click", () => {
   setStatus("Cancelling…");
 });
 
+// ───────────────────────── video review ─────────────────────────
+let reviewOff = new Set<number>();
+let reviewRegions: { t0: number; t1: number; x: number; y: number; w: number; h: number }[] = [];
+let reviewDim = { w: 0, h: 0, duration: 0 };
+let reviewUrls: string[] = [];
+let drawingRegion = false;
+
+function fmtClock(t: number) {
+  const m = Math.floor(t / 60);
+  return `${m}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
+}
+
+function showReview(tracks: ReviewTrack[], w: number, h: number, duration: number) {
+  reviewOff = new Set();
+  reviewRegions = [];
+  reviewDim = { w, h, duration };
+  reviewUrls.forEach(revoke);
+  reviewUrls = [];
+  showProgress(false);
+  const v = $<HTMLVideoElement>("reviewVideo");
+  v.src = srcVideoUrl;
+  const list = $("trackList");
+  list.innerHTML = "";
+  let doubtful = 0;
+  const order = [...tracks].sort((a, b) => a.best - b.best);
+  for (const t of order) {
+    const doubt = t.best < 45 || t.wide > 0.8 * Math.min(w, h);
+    if (doubt) doubtful++;
+    const li = document.createElement("li");
+    li.className = doubt ? "doubt" : "";
+    let img = '<span class="ph"></span>';
+    if (t.thumb) {
+      const u = URL.createObjectURL(t.thumb);
+      reviewUrls.push(u);
+      img = `<img src="${u}" alt="" />`;
+    }
+    li.innerHTML = `${img}<span><b>${fmtClock(t.t0)}–${fmtClock(t.t1)}</b>${doubt ? " · unsure" : ""}<br><label><input type="checkbox" checked> cover</label> · <button type="button">go to</button></span>`;
+    li.querySelector("input")!.addEventListener("change", (e) => {
+      const on = (e.target as HTMLInputElement).checked;
+      li.classList.toggle("off", !on);
+      if (on) reviewOff.delete(t.id);
+      else reviewOff.add(t.id);
+    });
+    li.querySelector("button")!.addEventListener("click", () => {
+      v.currentTime = t.t0;
+      v.pause();
+    });
+    list.appendChild(li);
+  }
+  $("reviewSummary").textContent =
+    `${tracks.length} face area${tracks.length === 1 ? "" : "s"} found` +
+    (doubtful ? `, ${doubtful} look doubtful (listed first — untick any that aren’t faces)` : "") +
+    ". Scrub the video: if a face has no cover, add one.";
+  $("regionLenRow").hidden = true;
+  $("regionHint").hidden = true;
+  $("reviewOverlay").setAttribute("hidden", "");
+  drawingRegion = false;
+  $("reviewView").hidden = false;
+  setStatus("Review step — nothing is saved until you press the button.");
+}
+
+{
+  const svg = $("reviewOverlay") as unknown as SVGSVGElement;
+  const v = $<HTMLVideoElement>("reviewVideo");
+  let start: { x: number; y: number } | null = null;
+  let ghost: SVGRectElement | null = null;
+  const pt = (e: PointerEvent) => {
+    const r = svg.getBoundingClientRect();
+    return { x: ((e.clientX - r.left) / r.width) * reviewDim.w, y: ((e.clientY - r.top) / r.height) * reviewDim.h };
+  };
+  $("addRegion").addEventListener("click", () => {
+    drawingRegion = !drawingRegion;
+    v.pause();
+    svg.toggleAttribute("hidden", !drawingRegion);
+    svg.setAttribute("viewBox", `0 0 ${reviewDim.w} ${reviewDim.h}`);
+    $("regionLenRow").hidden = !drawingRegion;
+    $("regionHint").hidden = !drawingRegion;
+  });
+  svg.addEventListener("pointerdown", (e) => {
+    svg.setPointerCapture(e.pointerId);
+    start = pt(e);
+    ghost = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+    ghost.setAttribute("rx", "10");
+    svg.appendChild(ghost);
+  });
+  svg.addEventListener("pointermove", (e) => {
+    if (!start || !ghost) return;
+    const p = pt(e);
+    ghost.setAttribute("x", String(Math.min(start.x, p.x)));
+    ghost.setAttribute("y", String(Math.min(start.y, p.y)));
+    ghost.setAttribute("width", String(Math.abs(p.x - start.x)));
+    ghost.setAttribute("height", String(Math.abs(p.y - start.y)));
+  });
+  svg.addEventListener("pointerup", (e) => {
+    if (!start || !ghost) return;
+    const p = pt(e);
+    const x = Math.min(start.x, p.x);
+    const y = Math.min(start.y, p.y);
+    const w = Math.abs(p.x - start.x);
+    const h = Math.abs(p.y - start.y);
+    ghost.remove();
+    start = ghost = null;
+    if (w < 16 || h < 16) return;
+    const len = $<HTMLSelectElement>("regionLen").value;
+    const t0 = len === "whole" ? 0 : Math.max(0, v.currentTime - 0.3);
+    const t1 = len === "whole" ? reviewDim.duration : Math.min(reviewDim.duration, v.currentTime + Number(len));
+    const me = { t0, t1, x, y, w, h };
+    reviewRegions.push(me);
+    const li = document.createElement("li");
+    li.innerHTML = `<span class="ph"></span><span><b>${fmtClock(t0)}–${fmtClock(t1)}</b> · added by you<br><button type="button">remove</button></span>`;
+    li.querySelector("button")!.addEventListener("click", () => {
+      reviewRegions = reviewRegions.filter((r) => r !== me);
+      li.remove();
+    });
+    $("trackList").prepend(li);
+  });
+}
+
+$("reviewGo").addEventListener("click", () => {
+  $("reviewView").hidden = true;
+  $<HTMLVideoElement>("reviewVideo").pause();
+  showProgress(true);
+  setBar(W_SCAN, false);
+  setStatus("Covering faces and re-encoding…");
+  const extra: number[] = [];
+  for (const r of reviewRegions) extra.push(r.t0, r.t1, r.x, r.y, r.w, r.h);
+  send({ type: "review-done", id: activeId, off: [...reviewOff], extra });
+});
+
 $("again").addEventListener("click", () => {
   if (activeId) send({ type: "cancel", id: activeId });
   if (bigImageDone) {
@@ -677,6 +812,9 @@ function onWorkerMessage(ev: MessageEvent<FromWorker>) {
   switch (m.type) {
     case "progress":
       onProgress(m.p);
+      break;
+    case "review":
+      showReview(m.tracks, m.w, m.h, m.duration);
       break;
     case "probed": {
       activeId = 0;
