@@ -283,6 +283,29 @@ impl MultiYuNet {
             .collect()
     }
 
+    /// Detect on an RGBA frame of `w`×`h` that is a downscaled copy of a `src_w`×`src_h` source;
+    /// boxes come back in source pixels.
+    pub fn detect_rgba_scaled(
+        &mut self,
+        rgba: &[u8],
+        (w, h): (u32, u32),
+        (src_w, src_h): (u32, u32),
+        full: bool,
+    ) -> Result<Vec<FaceBox>, OnnxError> {
+        let mut v = self.detect_rgba_opt(rgba, w, h, full)?;
+        let (sx, sy) = (
+            src_w as f32 / w.max(1) as f32,
+            src_h as f32 / h.max(1) as f32,
+        );
+        for b in &mut v {
+            b.x *= sx;
+            b.y *= sy;
+            b.w *= sx;
+            b.h *= sy;
+        }
+        Ok(v)
+    }
+
     /// Detect on a full-size RGBA frame. Boxes are in source pixels, sorted best first
     /// (more agreeing scales, then higher score).
     pub fn detect_rgba(&mut self, rgba: &[u8], w: u32, h: u32) -> Result<Vec<FaceBox>, OnnxError> {

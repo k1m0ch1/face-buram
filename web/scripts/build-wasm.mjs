@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const outDir = join(root, "web/src/wasm");
 const raw = join(root, "target/wasm32-unknown-unknown/wasm/buram_wasm.wasm");
-const env = { ...process.env, PATH: `${process.env.USERPROFILE ?? ""}/.cargo/bin${process.platform === "win32" ? ";" : ":"}${process.env.PATH}` };
+const env = { ...process.env, RUSTFLAGS: `${process.env.RUSTFLAGS ?? ""} -C target-feature=+simd128`.trim(), PATH: `${process.env.USERPROFILE ?? ""}/.cargo/bin${process.platform === "win32" ? ";" : ":"}${process.env.PATH}` };
 const run = (cmd, args, opts = {}) => execFileSync(cmd, args, { stdio: "inherit", cwd: root, env, ...opts });
 
 run("cargo", ["build", "-p", "buram-wasm", "--target", "wasm32-unknown-unknown", "--profile", "wasm"]);
@@ -20,7 +20,7 @@ const wasm = join(outDir, "buram_bg.wasm");
 const wasmOpt = join(root, "web/node_modules/binaryen/bin/wasm-opt"); // node script
 const before = statSync(wasm).size;
 if (existsSync(wasmOpt)) {
-  run(process.execPath, [wasmOpt, "-Oz", "--enable-bulk-memory", "--enable-nontrapping-float-to-int", "--enable-sign-ext", "--enable-mutable-globals", "--strip-debug", "--strip-producers", wasm, "-o", wasm]);
+  run(process.execPath, [wasmOpt, "-Oz", "--enable-bulk-memory", "--enable-simd", "--enable-nontrapping-float-to-int", "--enable-sign-ext", "--enable-mutable-globals", "--strip-debug", "--strip-producers", wasm, "-o", wasm]);
 } else {
   console.warn("wasm-opt not found, skipping");
 }

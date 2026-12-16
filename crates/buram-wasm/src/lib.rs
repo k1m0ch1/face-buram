@@ -7,8 +7,8 @@
 //! after any call that may grow memory.
 
 use buram_core::{
-    Censor, CensorOptions, DetectParams, FaceBox, Mode, PicoDetector, Plan, Shape, Tracker,
-    TrackerConfig, YuNet,
+    Censor, CensorOptions, DetectParams, FaceBox, Mode, MultiYuNet, PicoDetector, Plan, Shape,
+    Tracker, TrackerConfig,
 };
 use wasm_bindgen::prelude::*;
 
@@ -27,6 +27,21 @@ fn to_boxes(flat: &[f32]) -> Vec<FaceBox> {
         .collect()
 }
 
+fn to_boxes6(flat: &[f32]) -> Vec<FaceBox> {
+    flat.chunks_exact(6)
+        .map(|c| FaceBox::new(c[0], c[1], c[2], c[3], c[4]).with_agree(c[5] as u8))
+        .collect()
+}
+
+/// `[x, y, w, h, score, agree]` per box (detector → tracker).
+fn to_flat6(boxes: &[FaceBox]) -> Vec<f32> {
+    let mut v = Vec::with_capacity(boxes.len() * 6);
+    for b in boxes {
+        v.extend_from_slice(&[b.x, b.y, b.w, b.h, b.score, b.agree as f32]);
+    }
+    v
+}
+
 fn to_flat(boxes: &[FaceBox]) -> Vec<f32> {
     let mut v = Vec::with_capacity(boxes.len() * 5);
     for b in boxes {
@@ -38,8 +53,9 @@ fn to_flat(boxes: &[FaceBox]) -> Vec<f32> {
 #[wasm_bindgen]
 pub struct Engine {
     det: PicoDetector,
-    yunet: Option<YuNet>,
-    use_yunet: bool,
+    /// Multi-scale YuNet; the model is embedded in this wasm (no download).
+    multi: MultiYuNet,
+    use_accurate: bool,
     censor: Censor,
     opts: CensorOptions,
     buf: Vec<u8>,
@@ -57,8 +73,9 @@ impl Engine {
             .map_err(|_| err("seed must be exactly 32 random bytes"))?;
         Ok(Engine {
             det: PicoDetector::new(),
-            yunet: None,
-            use_yunet: false,
+            multi: MultiYuNet::load(buram_core::yunet::embedded_model())
+                .map_err(|e| err(e.to_string()))?,
+            use_accurate: true,
             censor: Censor::new(seed),
             opts: CensorOptions::default(),
             buf: Vec::new(),
@@ -67,35 +84,20 @@ impl Engine {
         })
     }
 
-    /// Load the optional YuNet ONNX model (downloaded by the page after asking the user).
-    /// Fails if the bytes are not a YuNet model; the PICO detector stays active until
-    /// `use_accurate(true)`.
-    pub fn load_yunet(&mut self, onnx: &[u8]) -> Result<(), JsError> {
-        self.yunet = Some(YuNet::load(onnx).map_err(|e| err(e.to_string()))?);
-        Ok(())
+    /// Switch between the accurate multi-scale YuNet (`true`, default) and PICO (`false`).
+    pub fn use_accurate(&mut self, on: bool) {
+        self.use_accurate = on;
     }
 
-    pub fn has_yunet(&self) -> bool {
-        self.yunet.is_some()
-    }
-
-    /// Switch between PICO (`false`, default, embedded) and YuNet (`true`, needs `load_yunet`).
-    pub fn use_accurate(&mut self, on: bool) -> Result<(), JsError> {
-        if on && self.yunet.is_none() {
-            return Err(err("the accurate detector model is not loaded"));
+    /// Scales (longest side, px) the accurate detector runs at.
+    pub fn set_scales(&mut self, scales: &[u32]) {
+        if !scales.is_empty() {
+            self.multi.scales = scales.to_vec();
         }
-        self.use_yunet = on;
-        Ok(())
     }
 
-    /// Detector tuning. `max_side = 0` disables downscaling.
+    /// Detector tuning for PICO. `max_side = 0` disables downscaling.
     pub fn set_detect(&mut self, min_face: f32, min_score: f32, max_side: u32) {
-        if let Some(y) = self.yunet.as_mut() {
-            // PICO scores are cluster sums (~4..12); map the UI threshold onto YuNet's 0..1 score.
-            y.params.score = (0.65 - (min_score - 4.0) * 0.0375).clamp(0.3, 0.75);
-            y.params.min_face = min_face.min(20.0);
-            y.params.input_side = max_side.clamp(320, 640);
-        }
         self.det.params = DetectParams {
             min_face,
             min_score,
@@ -137,54 +139,51 @@ impl Engine {
         Ok(())
     }
 
-    /// Size `[w, h]` the detector wants frames scaled to (for `detect_scaled`).
+    /// Size `[w, h]` the detector wants frames scaled to (for `detect_scaled`). The accurate
+    /// detector scales internally, so it wants the frame at `max_side` (its largest scale).
     pub fn detect_size(&self, w: u32, h: u32) -> Vec<u32> {
-        let (a, b) = match (self.use_yunet, self.yunet.as_ref()) {
-            (true, Some(y)) => y.detect_size(w, h),
-            _ => self.det.detect_size(w, h),
-        };
+        if self.use_accurate {
+            let side = self.multi.scales.iter().copied().max().unwrap_or(960) as f32;
+            let s = (side / w.max(h).max(1) as f32).min(1.0);
+            return vec![
+                ((w as f32 * s).round() as u32).max(1),
+                ((h as f32 * s).round() as u32).max(1),
+            ];
+        }
+        let (a, b) = self.det.detect_size(w, h);
         vec![a, b]
     }
 
-    /// Detect on a full-size RGBA image passed by value (simple path; one copy into wasm).
+    /// Detect faces in a full-size RGBA still image passed by value. Boxes `[x,y,w,h,score]`.
     pub fn detect(&mut self, rgba: &[u8], w: u32, h: u32) -> Result<Vec<f32>, JsError> {
         if rgba.len() != (w as usize) * (h as usize) * 4 {
             return Err(err("rgba length != w*h*4"));
         }
-        self.detect_any(rgba, w, h)
-    }
-
-    /// Detect using the engine frame buffer (see `frame_ptr`), which must hold the full frame.
-    pub fn detect_frame(&mut self) -> Vec<f32> {
-        let f = core::mem::take(&mut self.buf);
-        let out = self.detect_any(&f, self.fw, self.fh);
-        self.buf = f;
-        out.unwrap_or_default()
+        if self.use_accurate {
+            let all = self
+                .multi
+                .detect_rgba(rgba, w, h)
+                .map_err(|e| err(e.to_string()))?;
+            return Ok(to_flat(&MultiYuNet::filter_still(all, w, h)));
+        }
+        Ok(to_flat(&self.det.detect_rgba(rgba, w, h)))
     }
 
     /// Detect using the frame buffer holding a frame already scaled to `detect_size(src_w, src_h)`;
-    /// boxes come back in source coordinates.
-    pub fn detect_scaled(&mut self, src_w: u32, src_h: u32) -> Vec<f32> {
+    /// boxes `[x,y,w,h,score,agree]` in source coordinates. `full = false` skips the most
+    /// expensive scale (alternate between frames; the tracker bridges the rest).
+    pub fn detect_scaled(&mut self, src_w: u32, src_h: u32, full: bool) -> Vec<f32> {
         let f = core::mem::take(&mut self.buf);
-        let out = match (self.use_yunet, self.yunet.as_mut()) {
-            (true, Some(y)) => y
+        let out = if self.use_accurate {
+            self.multi
+                .detect_rgba_scaled(&f, (self.fw, self.fh), (src_w, src_h), full)
+                .unwrap_or_default()
+        } else {
+            self.det
                 .detect_rgba_scaled(&f, self.fw, self.fh, src_w, src_h)
-                .unwrap_or_default(),
-            _ => self
-                .det
-                .detect_rgba_scaled(&f, self.fw, self.fh, src_w, src_h),
         };
         self.buf = f;
-        to_flat(&out)
-    }
-
-    fn detect_any(&mut self, rgba: &[u8], w: u32, h: u32) -> Result<Vec<f32>, JsError> {
-        match (self.use_yunet, self.yunet.as_mut()) {
-            (true, Some(y)) => Ok(to_flat(
-                &y.detect_rgba(rgba, w, h).map_err(|e| err(e.to_string()))?,
-            )),
-            _ => Ok(to_flat(&self.det.detect_rgba(rgba, w, h))),
-        }
+        to_flat6(&out)
     }
 
     /// (Re)size the frame buffer to `w*h*4` bytes and return its address in wasm memory.
@@ -229,6 +228,33 @@ impl Engine {
     }
 }
 
+/// Scene-cut detector for the scan pass (RGBA frames of any size, e.g. the scaled scan frames).
+#[wasm_bindgen]
+pub struct CutDetector {
+    inner: buram_core::SceneCutDetector,
+}
+
+#[wasm_bindgen]
+impl CutDetector {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> CutDetector {
+        CutDetector {
+            inner: buram_core::SceneCutDetector::default(),
+        }
+    }
+
+    /// Feed the engine's current frame buffer; `true` when this frame starts a new scene.
+    pub fn push_engine_frame(&mut self, eng: &Engine) -> bool {
+        self.inner.push_rgba(&eng.buf, eng.fw, eng.fh)
+    }
+}
+
+impl Default for CutDetector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Video tracker. Feed per-frame detections, then `finish()` into a `FramePlan`.
 #[wasm_bindgen]
 pub struct VideoTracker {
@@ -237,6 +263,7 @@ pub struct VideoTracker {
 
 #[wasm_bindgen]
 impl VideoTracker {
+    /// Tracker for PICO detections.
     #[wasm_bindgen(constructor)]
     pub fn new(fps: f32, hold_frames: u32, stride: u32) -> VideoTracker {
         let cfg = TrackerConfig {
@@ -250,11 +277,26 @@ impl VideoTracker {
         }
     }
 
-    /// Push one frame's detections (flat boxes; empty array for skipped frames).
-    /// Returns the causal boxes for that frame.
+    /// Tracker tuned for the accurate multi-scale detector (same config as the CLI).
+    /// `min_dim` = shorter frame side in px.
+    pub fn accurate(fps: f32, stride: u32, min_dim: u32) -> VideoTracker {
+        VideoTracker {
+            inner: Some(Tracker::new(TrackerConfig::accurate(fps, stride, min_dim))),
+        }
+    }
+
+    /// Declare that the next pushed frame starts a new scene (hard cut).
+    pub fn mark_cut(&mut self) {
+        if let Some(t) = self.inner.as_mut() {
+            t.mark_cut();
+        }
+    }
+
+    /// Push one frame's detections (flat boxes of 6 floats `[x,y,w,h,score,agree]`; empty array
+    /// for skipped frames). Returns the causal boxes (5 floats each) for that frame.
     pub fn push(&mut self, boxes: &[f32]) -> Result<Vec<f32>, JsError> {
         let t = self.inner.as_mut().ok_or_else(|| err("tracker finished"))?;
-        Ok(to_flat(&t.push(&to_boxes(boxes))))
+        Ok(to_flat(&t.push(&to_boxes6(boxes))))
     }
 
     pub fn finish(&mut self) -> Result<FramePlan, JsError> {
