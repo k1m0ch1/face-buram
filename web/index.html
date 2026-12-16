@@ -82,7 +82,7 @@
             <p class="note" id="reviewSummary"></p>
             <div class="video-wrap">
               <video id="reviewVideo" controls playsinline muted preload="auto"></video>
-              <svg id="reviewOverlay" class="overlay review-overlay" hidden></svg>
+              <svg id="reviewOverlay" class="overlay review-overlay" aria-label="Planned covers"></svg>
             </div>
             <div class="seg-row">
               <button id="addRegion" class="btn ghost" type="button">＋ Cover a missed face…</button>
@@ -94,7 +94,7 @@
                   <option value="whole">the whole clip</option>
                 </select>
               </label>
-              <span class="hint" id="regionHint" hidden>Pause the video on the face, then drag a box around it.</span>
+              <span class="hint" id="regionHint" hidden>Pause the video on the face, then drag a circle around it, or use the keyboard: arrow keys move, + / − resize, Enter adds.</span>
             </div>
             <ul id="trackList" class="tracks"></ul>
             <div class="run-row"><button id="reviewGo" class="btn primary" type="button">Looks good — censor the video</button></div>
@@ -103,12 +103,14 @@
           <div id="srcView" class="view" hidden>
             <video id="videoSrc" controls playsinline muted preload="metadata"></video>
             <p class="note" id="srcNote"></p>
+            <p class="note" id="estimate"></p>
           </div>
           <div class="run-row"><button id="run" class="btn primary" type="button" hidden>Censor video</button></div>
 
           <div id="videoView" class="view" hidden>
             <video id="videoOut" controls playsinline></video>
             <p class="note" id="videoNote"></p>
+            <p class="note" id="checkRow" hidden></p>
           </div>
 
           <div id="actions" class="actions" hidden>
@@ -167,7 +169,7 @@
           <div class="row" id="speedRow" hidden>
             <label for="speed">Video speed</label>
             <select id="speed">
-              <option value="fast">Fast</option>
+              <option value="fast">Fast (long clips; review needed)</option>
               <option value="balanced" selected>Balanced</option>
               <option value="thorough">Thorough (slower, finds more)</option>
             </select>

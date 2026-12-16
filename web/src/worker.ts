@@ -115,10 +115,11 @@ async function censorImage(id: number, file: File, o: Opts, boxes: number[], out
 
 // Accurate detector: how often it runs (the tracker bridges the frames in between) and at which
 // scales (longest side, px). Thorough runs every frame at all three scales, like the CLI default.
+// `hiEvery`: the largest scale runs on every N-th detection only.
 const SPEED = {
-  fast: { stride: 3, side: 384, scales: [480, 960] },
-  balanced: { stride: 2, side: 512, scales: [480, 960, 1920] },
-  thorough: { stride: 1, side: 640, scales: [480, 960, 1920] },
+  fast: { stride: 3, side: 384, scales: [480, 960, 1920], hiEvery: 2 },
+  balanced: { stride: 2, side: 512, scales: [480, 960, 1920], hiEvery: 2 },
+  thorough: { stride: 1, side: 640, scales: [480, 960, 1920], hiEvery: 2 },
 } as const;
 
 /** Pool of detection workers (accurate detector); the main worker keeps decoding while they run. */
@@ -272,6 +273,7 @@ async function processVideo(id: number, file: File, o: Opts) {
   // ── pass 1: scan (frames decoded one at a time; accurate detection runs in a worker pool)
   const accurate = o.detector === "accurate";
   const eng = newEngine(o, sp.side, [...sp.scales]);
+  const checks: number[] = [];
   let plan: import("./wasm/buram.js").FramePlan | null = null;
   let trackSet: import("./wasm/buram.js").TrackSet | null = null;
   const stamps: number[] = [];
@@ -282,7 +284,11 @@ async function processVideo(id: number, file: File, o: Opts) {
     const tracker = accurate ? VideoTracker.accurate(fps, stride, Math.min(W, H)) : new VideoTracker(fps, Math.round(fps * 0.4), stride);
     const cuts = new CutDetector();
     if (accurate) {
-      const n = Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 4) - 1));
+      // Each detector worker owns a wasm instance + frame buffers: keep the pool small, and smaller
+      // still on low-memory devices (phones / 4 GB laptops).
+      const mem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 8;
+      const cap = mem <= 4 ? 2 : 3;
+      const n = Math.max(1, Math.min(cap, (navigator.hardwareConcurrency || 4) - 1));
       pool = await DetPool.create(n, [...sp.scales]);
     }
     const sink = new CanvasSink(track, { width: dw, height: dh, fit: "fill", poolSize: 2 });
@@ -319,14 +325,15 @@ async function processVideo(id: number, file: File, o: Opts) {
         if (pool) {
           const w = await pool.acquire();
           check();
-          p = pool.run(w, img.data.buffer as ArrayBuffer, dw, dh, W, H, true);
+          // the largest scale runs on every other detection only (as in the CLI): ~1.6x faster
+          p = pool.run(w, img.data.buffer as ArrayBuffer, dw, dh, W, H, (sp.hiEvery as number) === 1 || (idx / stride) % sp.hiEvery === 0);
         } else {
           p = Promise.resolve(eng.detect_scaled(W, H, true));
         }
       }
       inflight.push({ cut, p });
       idx++;
-      await drain(pool ? pool.size * 2 : 0);
+      await drain(pool ? pool.size + 1 : 0);
     }
     await drain(0);
     prog({ phase: "scan", done: idx, total: idx, faces });
@@ -374,10 +381,17 @@ async function processVideo(id: number, file: File, o: Opts) {
           thumb = null;
         }
       }
-      infos.push({ id: i, t0: stamps[Math.min(stamps.length - 1, f0)] ?? 0, t1: stamps[Math.min(stamps.length - 1, f1)] ?? 0, best, wide, thumb });
+      infos.push({ id: i, t0: stamps[Math.min(stamps.length - 1, f0)] ?? 0, t1: stamps[Math.min(stamps.length - 1, f1)] ?? 0, best, wide, thumb, items });
+      // a face area that ends mid-video is where a face may slip out of its cover: suggest a look
+      if (f1 < stamps.length - 8 && f1 - f0 >= fps) checks.push(stamps[Math.min(stamps.length - 1, f1)] ?? 0);
       if (i % 4 === 0) prog({ phase: "review", done: i, total: ts.count() });
     }
-    post({ type: "review", id, tracks: infos, fps, w: W, h: H, duration });
+    checks.sort((a, b) => a - b);
+    const merged: number[] = [];
+    for (const c of checks) if (!merged.length || c - merged[merged.length - 1] > 1.5) merged.push(c);
+    checks.length = 0;
+    checks.push(...merged.slice(0, 12));
+    post({ type: "review", id, tracks: infos, fps, w: W, h: H, duration, stamps: Float64Array.from(stamps) });
     const decision = await new Promise<{ off: number[]; extra: number[] }>((resolve, reject) => {
       reviewWaiters.set(id, resolve);
       const t = setInterval(() => {
@@ -551,6 +565,7 @@ async function processVideo(id: number, file: File, o: Opts) {
     hasAudio,
     onDisk: access !== null,
     codec,
+    checks,
   });
 }
 

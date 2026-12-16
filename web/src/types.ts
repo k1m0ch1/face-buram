@@ -57,8 +57,10 @@ export type FromWorker =
       hasAudio: boolean;
       onDisk: boolean;
       codec: string;
+      /** seconds where a face area ended without a scene cut: worth a manual look */
+      checks: number[];
     }
-  | { type: "review"; id: number; tracks: ReviewTrack[]; fps: number; w: number; h: number; duration: number }
+  | { type: "review"; id: number; tracks: ReviewTrack[]; fps: number; w: number; h: number; duration: number; stamps: Float64Array }
   | { type: "probed"; id: number; ok: boolean; codec: string | null; w: number; h: number; duration: number; message?: string }
   | { type: "canceled"; id: number }
   | { type: "error"; id: number; message: string };
@@ -73,4 +75,6 @@ export interface ReviewTrack {
   /** widest box in source px */
   wide: number;
   thumb: Blob | null;
+  /** covered boxes, flat `[frame, x, y, w, h]…` in source px (drawn live on the review video) */
+  items: Float32Array;
 }

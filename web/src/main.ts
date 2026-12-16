@@ -120,6 +120,7 @@ document.querySelector(".panel")!.addEventListener("input", (e) => {
   refreshOptionUi();
   const t = e.target as HTMLElement;
   if (t.id === "detector") return; // handled by its own change listener
+  if (t.id === "speed") updateEstimate();
   if (t.id === "sens" || t.id === "speed") {
     // sensitivity changes the detector → re-detect for images
     if (kind === "image" && file && readOpts().minScore !== lastDetectScore) startImage();
@@ -196,8 +197,36 @@ function setBar(frac: number, indeterminate: boolean) {
   bar.setAttribute("aria-valuenow", String(Math.round(pct)));
 }
 
-// scan is a cheap pass, encode is the expensive one: weight them so the bar doesn't stall at 50%.
-const W_SCAN = 0.3;
+// Measured on real clips: finding faces is ~90 % of the wall time, encoding ~10 %.
+const W_SCAN = 0.88;
+const SCAN_FRAMES_KEY = "buram.scanFps"; // measured video-frames/s of the last scan, per speed setting
+// Typical frames/s of the face search on a mid-range laptop, per speed (until we measure this device).
+const PRIOR_FPS: Record<Speed, number> = { fast: 6, balanced: 3, thorough: 1.5 };
+let probedInfo: { duration: number; w: number; h: number } | null = null;
+
+function scanFpsFor(speed: Speed): number {
+  try {
+    const m = JSON.parse(localStorage.getItem(SCAN_FRAMES_KEY) ?? "{}") as Partial<Record<Speed, number>>;
+    if (m[speed] && m[speed]! > 0) return m[speed]!;
+  } catch {
+    /* ignore */
+  }
+  // scale the prior by frame size: the 886x1920 test clip is the reference
+  const px = probedInfo ? probedInfo.w * probedInfo.h : 886 * 1920;
+  return PRIOR_FPS[speed] * Math.max(0.5, Math.min(3, (886 * 1920) / px));
+}
+
+/** Up-front time estimate on the "Censor video" screen. */
+function updateEstimate() {
+  const el = document.getElementById("estimate");
+  if (!el || !probedInfo || kind !== "video") return;
+  const speed = readOpts().speed;
+  const frames = probedInfo.duration * 30;
+  const secs = (frames / scanFpsFor(speed)) * 1.12;
+  let msg = `Estimated time: about ${secs >= 90 ? Math.round(secs / 60) + " min" : Math.max(10, Math.round(secs / 10) * 10) + " s"} on this device at “${speed === "fast" ? "Fast" : speed === "balanced" ? "Balanced" : "Thorough"}”.`;
+  if (secs > 240 && speed !== "fast") msg += " Long clip: choose “Fast” to finish sooner (it may miss more, so use the review step).";
+  el.textContent = msg;
+}
 function onProgress(p: Progress) {
   const now = performance.now();
   if (p.phase !== curPhase) {
@@ -235,17 +264,26 @@ function onProgress(p: Progress) {
   $("frameText").textContent = `${p.done.toLocaleString()} / ${p.total.toLocaleString()} frames`;
 
   const dt = (now - lastSample.t) / 1000;
-  if (dt >= 0.4) {
+  if (dt >= 1.5) {
+    // long window + heavy smoothing: the ETA must not jump around
     const inst = (p.done - lastSample.d) / dt;
-    smooth = smooth === 0 ? inst : smooth * 0.7 + inst * 0.3;
+    smooth = smooth === 0 ? inst : smooth * 0.85 + inst * 0.15;
     lastSample = { t: now, d: p.done };
+    if (p.phase === "scan" && p.done > 30) {
+      try {
+        const m = JSON.parse(localStorage.getItem(SCAN_FRAMES_KEY) ?? "{}") as Record<string, number>;
+        m[readOpts().speed] = Number(smooth.toFixed(2));
+        localStorage.setItem(SCAN_FRAMES_KEY, JSON.stringify(m));
+      } catch {
+        /* private mode */
+      }
+    }
   }
   if (smooth > 0) {
     $("rateText").textContent = `${smooth.toFixed(1)} fps`;
     const left = Math.max(0, p.total - p.done) / smooth;
-    // Whole-job ETA. Encoding is much quicker than the face search (it runs on the GPU/encoder);
-    // use ~0.35× of the scan time as the prior and the measured speed once encoding starts.
-    const eta = p.phase === "scan" ? left + (p.total / smooth) * 0.35 : left;
+    // Whole-job ETA: encoding is ~1/9 of the scan time (see W_SCAN).
+    const eta = p.phase === "scan" ? left + (p.total / smooth) * 0.12 : left;
     $("etaText").textContent = `~${fmtTime(eta)} left`;
   }
   setStatus(
@@ -654,6 +692,27 @@ $("cancel").addEventListener("click", () => {
   setStatus("Cancelling…");
 });
 
+/** Moments where a face area ended mid-video: the likeliest places for a face to slip out of its cover. */
+function showChecks(times: number[]) {
+  const box = $("checkRow");
+  box.innerHTML = "";
+  box.hidden = times.length === 0;
+  if (!times.length) return;
+  box.append("Worth a closer look: ");
+  const v = $<HTMLVideoElement>("videoOut");
+  for (const t of times) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "linkish";
+    b.textContent = fmtClock(t);
+    b.addEventListener("click", () => {
+      v.currentTime = Math.max(0, t - 1);
+      void v.play();
+    });
+    box.append(b, " ");
+  }
+}
+
 // ───────────────────────── video review ─────────────────────────
 let reviewOff = new Set<number>();
 let reviewRegions: { t0: number; t1: number; x: number; y: number; w: number; h: number }[] = [];
@@ -661,26 +720,113 @@ let reviewDim = { w: 0, h: 0, duration: 0 };
 let reviewUrls: string[] = [];
 let drawingRegion = false;
 
-function fmtClock(t: number) {
+function fmtClock(t: number, tenths = false) {
   const m = Math.floor(t / 60);
-  return `${m}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
+  const sec = t % 60;
+  return tenths ? `${m}:${sec.toFixed(1).padStart(4, "0")}` : `${m}:${String(Math.floor(sec)).padStart(2, "0")}`;
 }
 
-function showReview(tracks: ReviewTrack[], w: number, h: number, duration: number) {
+let reviewTracks: ReviewTrack[] = [];
+let reviewStamps: Float64Array = new Float64Array(0);
+let highlight = -1;
+
+/** Index of the frame shown at time `t` (stamps are ascending). */
+function frameAt(t: number): number {
+  const ts = reviewStamps;
+  let lo = 0;
+  let hi = ts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (ts[mid] < t) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo > 0 && Math.abs(ts[lo - 1] - t) <= Math.abs(ts[lo] - t)) lo--;
+  return lo;
+}
+
+/** Box of a track on frame `f` (items are `[frame,x,y,w,h]…`, sorted by frame), or null. */
+function trackBoxAt(items: Float32Array, f: number): [number, number, number, number] | null {
+  let lo = 0;
+  let hi = items.length / 5 - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const fm = items[mid * 5];
+    if (fm === f) return [items[mid * 5 + 1], items[mid * 5 + 2], items[mid * 5 + 3], items[mid * 5 + 4]];
+    if (fm < f) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return null;
+}
+
+function isDoubtful(t: ReviewTrack) {
+  return t.best < 45 || t.wide > 0.28 * Math.min(reviewDim.w, reviewDim.h);
+}
+
+/** Draw the covers that will be painted on the frame currently shown (and the greyed-out unticked ones). */
+function drawPlanned() {
+  const v = $<HTMLVideoElement>("reviewVideo");
+  const layer = document.getElementById("coverLayer");
+  if (!layer || $("reviewView").hidden) return;
+  const f = frameAt(v.currentTime);
+  const pad = readOpts().padding;
+  layer.innerHTML = "";
+  const add = (b: number[], cls: string) => {
+    const e = document.createElementNS(SVGNS, "ellipse");
+    const w = b[2] * (1 + pad);
+    const h = b[3] * (1 + pad);
+    e.setAttribute("cx", String(b[0] + b[2] / 2));
+    e.setAttribute("cy", String(b[1] + b[3] / 2));
+    e.setAttribute("rx", String(w / 2));
+    e.setAttribute("ry", String(h / 2));
+    e.setAttribute("class", cls);
+    layer.appendChild(e);
+  };
+  for (const t of reviewTracks) {
+    const b = trackBoxAt(t.items, f);
+    if (!b) continue;
+    const off = reviewOff.has(t.id);
+    add(b, `${off ? "off" : "on"}${t.id === highlight ? " hl" : ""}${!off && isDoubtful(t) ? " doubt" : ""}`);
+  }
+  for (const r of reviewRegions) if (v.currentTime >= r.t0 && v.currentTime <= r.t1) add([r.x, r.y, r.w, r.h], "on manual");
+}
+
+/** Small thumbnail of the current video frame around a box (for cards of covers the user added). */
+function cropThumb(v: HTMLVideoElement, x: number, y: number, w: number, h: number): string | null {
+  try {
+    const sc = v.videoWidth / reviewDim.w;
+    const c = document.createElement("canvas");
+    c.width = c.height = 88;
+    const pad = Math.max(w, h) * 0.35;
+    c.getContext("2d")!.drawImage(v, (x - pad) * sc, (y - pad) * sc, (w + 2 * pad) * sc, (h + 2 * pad) * sc, 0, 0, 88, 88);
+    return c.toDataURL("image/jpeg", 0.7);
+  } catch {
+    return null;
+  }
+}
+
+function showReview(tracks: ReviewTrack[], w: number, h: number, duration: number, stamps: Float64Array) {
   reviewOff = new Set();
   reviewRegions = [];
   reviewDim = { w, h, duration };
+  reviewTracks = tracks;
+  reviewStamps = stamps;
+  highlight = -1;
   reviewUrls.forEach(revoke);
   reviewUrls = [];
   showProgress(false);
   const v = $<HTMLVideoElement>("reviewVideo");
   v.src = srcVideoUrl;
+  const svg = $("reviewOverlay") as unknown as SVGSVGElement;
+  svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+  svg.removeAttribute("hidden");
+  svg.classList.remove("drawing");
+  svg.innerHTML = '<g id="coverLayer"></g>';
   const list = $("trackList");
   list.innerHTML = "";
   let doubtful = 0;
-  const order = [...tracks].sort((a, b) => a.best - b.best);
+  const order = [...tracks].sort((a, b) => Number(isDoubtful(b)) - Number(isDoubtful(a)) || a.best - b.best);
   for (const t of order) {
-    const doubt = t.best < 45 || t.wide > 0.8 * Math.min(w, h);
+    const doubt = isDoubtful(t);
     if (doubt) doubtful++;
     const li = document.createElement("li");
     li.className = doubt ? "doubt" : "";
@@ -690,29 +836,45 @@ function showReview(tracks: ReviewTrack[], w: number, h: number, duration: numbe
       reviewUrls.push(u);
       img = `<img src="${u}" alt="" />`;
     }
-    li.innerHTML = `${img}<span><b>${fmtClock(t.t0)}–${fmtClock(t.t1)}</b>${doubt ? " · unsure" : ""}<br><label><input type="checkbox" checked> cover</label> · <button type="button">go to</button></span>`;
+    li.innerHTML = `${img}<span><b>${fmtClock(t.t0, true)}–${fmtClock(t.t1, true)}</b>${doubt ? " · unsure" : ""}<br><label><input type="checkbox" checked> cover</label> · <button type="button">go to</button></span>`;
+    li.title = `${(t.t1 - t.t0).toFixed(1)} s`;
     li.querySelector("input")!.addEventListener("change", (e) => {
       const on = (e.target as HTMLInputElement).checked;
       li.classList.toggle("off", !on);
       if (on) reviewOff.delete(t.id);
       else reviewOff.add(t.id);
+      drawPlanned();
     });
     li.querySelector("button")!.addEventListener("click", () => {
-      v.currentTime = t.t0;
+      const mid = Math.floor(t.items.length / 10) * 5;
+      v.currentTime = stamps[Math.min(stamps.length - 1, t.items[mid])] ?? t.t0;
       v.pause();
+      highlight = t.id;
+      drawPlanned();
+      v.scrollIntoView({ block: "nearest" });
     });
     list.appendChild(li);
   }
   $("reviewSummary").textContent =
     `${tracks.length} face area${tracks.length === 1 ? "" : "s"} found` +
     (doubtful ? `, ${doubtful} look doubtful (listed first — untick any that aren’t faces)` : "") +
-    ". Scrub the video: if a face has no cover, add one.";
+    ". The yellow circles on the video are what will be covered. Scrub the video: if a face has no circle, add one.";
   $("regionLenRow").hidden = true;
   $("regionHint").hidden = true;
-  $("reviewOverlay").setAttribute("hidden", "");
   drawingRegion = false;
   $("reviewView").hidden = false;
   setStatus("Review step — nothing is saved until you press the button.");
+  drawPlanned();
+}
+
+{
+  const v = $<HTMLVideoElement>("reviewVideo");
+  const tick = () => {
+    drawPlanned();
+    if (!$("reviewView").hidden && !v.paused) requestAnimationFrame(tick);
+  };
+  v.addEventListener("play", () => requestAnimationFrame(tick));
+  for (const ev of ["seeked", "timeupdate", "loadeddata", "pause"]) v.addEventListener(ev, drawPlanned);
 }
 
 {
@@ -724,18 +886,82 @@ function showReview(tracks: ReviewTrack[], w: number, h: number, duration: numbe
     const r = svg.getBoundingClientRect();
     return { x: ((e.clientX - r.left) / r.width) * reviewDim.w, y: ((e.clientY - r.top) / r.height) * reviewDim.h };
   };
-  $("addRegion").addEventListener("click", () => {
-    drawingRegion = !drawingRegion;
+  const commit = (x: number, y: number, w: number, h: number) => {
+    const len = $<HTMLSelectElement>("regionLen").value;
+    const t0 = len === "whole" ? 0 : Math.max(0, v.currentTime - 0.3);
+    const t1 = len === "whole" ? reviewDim.duration : Math.min(reviewDim.duration, v.currentTime + Number(len));
+    const me = { t0, t1, x, y, w, h };
+    reviewRegions.push(me);
+    const th = cropThumb(v, x, y, w, h);
+    const li = document.createElement("li");
+    li.innerHTML = `${th ? `<img src="${th}" alt="" />` : '<span class="ph"></span>'}<span><b>${fmtClock(t0, true)}–${fmtClock(t1, true)}</b> · added by you<br><button type="button">remove</button></span>`;
+    li.querySelector("button")!.addEventListener("click", () => {
+      reviewRegions = reviewRegions.filter((r) => r !== me);
+      li.remove();
+      drawPlanned();
+    });
+    $("trackList").prepend(li);
+    drawPlanned();
+  };
+  const setMode = (on: boolean) => {
+    drawingRegion = on;
     v.pause();
-    svg.toggleAttribute("hidden", !drawingRegion);
-    svg.setAttribute("viewBox", `0 0 ${reviewDim.w} ${reviewDim.h}`);
-    $("regionLenRow").hidden = !drawingRegion;
-    $("regionHint").hidden = !drawingRegion;
-  });
+    svg.classList.toggle("drawing", on);
+    $("regionLenRow").hidden = !on;
+    $("regionHint").hidden = !on;
+    svg.querySelector("#kbBox")?.remove();
+    if (!on) return;
+    // keyboard placement: a circle in the middle that Arrow keys move, +/- resize, Enter confirms
+    const s0 = Math.round(Math.min(reviewDim.w, reviewDim.h) * 0.18);
+    const r = document.createElementNS(SVGNS, "rect");
+    r.id = "kbBox";
+    r.setAttribute("tabindex", "0");
+    r.setAttribute("role", "application");
+    r.setAttribute("aria-label", "New cover. Arrow keys move it, plus and minus resize it, Enter adds it, Escape cancels.");
+    r.setAttribute("x", String((reviewDim.w - s0) / 2));
+    r.setAttribute("y", String((reviewDim.h - s0) / 2));
+    r.setAttribute("width", String(s0));
+    r.setAttribute("height", String(s0));
+    r.setAttribute("rx", String(s0 / 2));
+    svg.appendChild(r);
+    r.addEventListener("keydown", (e) => {
+      const step = Math.max(4, reviewDim.w / 100) * (e.shiftKey ? 5 : 1);
+      let x = Number(r.getAttribute("x"));
+      let y = Number(r.getAttribute("y"));
+      let sz = Number(r.getAttribute("width"));
+      if (e.key === "ArrowLeft") x -= step;
+      else if (e.key === "ArrowRight") x += step;
+      else if (e.key === "ArrowUp") y -= step;
+      else if (e.key === "ArrowDown") y += step;
+      else if (e.key === "+" || e.key === "=") sz += step;
+      else if (e.key === "-") sz = Math.max(16, sz - step);
+      else if (e.key === "Enter") {
+        e.preventDefault();
+        commit(x, y, sz, sz);
+        setMode(false);
+        $("addRegion").focus();
+        return;
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        setMode(false);
+        $("addRegion").focus();
+        return;
+      } else return;
+      e.preventDefault();
+      r.setAttribute("x", String(x));
+      r.setAttribute("y", String(y));
+      r.setAttribute("width", String(sz));
+      r.setAttribute("height", String(sz));
+      r.setAttribute("rx", String(sz / 2));
+    });
+    r.focus();
+  };
+  $("addRegion").addEventListener("click", () => setMode(!drawingRegion));
   svg.addEventListener("pointerdown", (e) => {
+    if (!drawingRegion) return;
     svg.setPointerCapture(e.pointerId);
     start = pt(e);
-    ghost = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+    ghost = document.createElementNS(SVGNS, "rect");
     ghost.setAttribute("rx", "10");
     svg.appendChild(ghost);
   });
@@ -757,18 +983,7 @@ function showReview(tracks: ReviewTrack[], w: number, h: number, duration: numbe
     ghost.remove();
     start = ghost = null;
     if (w < 16 || h < 16) return;
-    const len = $<HTMLSelectElement>("regionLen").value;
-    const t0 = len === "whole" ? 0 : Math.max(0, v.currentTime - 0.3);
-    const t1 = len === "whole" ? reviewDim.duration : Math.min(reviewDim.duration, v.currentTime + Number(len));
-    const me = { t0, t1, x, y, w, h };
-    reviewRegions.push(me);
-    const li = document.createElement("li");
-    li.innerHTML = `<span class="ph"></span><span><b>${fmtClock(t0)}–${fmtClock(t1)}</b> · added by you<br><button type="button">remove</button></span>`;
-    li.querySelector("button")!.addEventListener("click", () => {
-      reviewRegions = reviewRegions.filter((r) => r !== me);
-      li.remove();
-    });
-    $("trackList").prepend(li);
+    commit(x, y, w, h);
   });
 }
 
@@ -814,7 +1029,7 @@ function onWorkerMessage(ev: MessageEvent<FromWorker>) {
       onProgress(m.p);
       break;
     case "review":
-      showReview(m.tracks, m.w, m.h, m.duration);
+      showReview(m.tracks, m.w, m.h, m.duration, m.stamps);
       break;
     case "probed": {
       activeId = 0;
@@ -825,6 +1040,8 @@ function onWorkerMessage(ev: MessageEvent<FromWorker>) {
         break;
       }
       $("run").hidden = false;
+      probedInfo = { duration: m.duration, w: m.w, h: m.h };
+      updateEstimate();
       $("srcNote").textContent = `${file?.name ?? ""} · ${fmtBytes(file?.size ?? 0)} · ${m.w}×${m.h} · ${fmtTime(m.duration)}`;
       setStatus("Pick how to cover faces, then press “Censor video”.");
       break;
@@ -892,6 +1109,7 @@ function onWorkerMessage(ev: MessageEvent<FromWorker>) {
         `${m.boxCount} cover boxes across ${m.frames} frames. ` +
         (m.hasAudio ? "Audio kept. " : "") +
         "No face finder is perfect: watch the result from start to end before sharing — faces turned away, tiny or blurred can slip through.";
+      showChecks(m.checks);
       setStatus("Finished — now check the whole video before you share it.", "");
       break;
     }

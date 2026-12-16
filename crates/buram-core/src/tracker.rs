@@ -574,7 +574,14 @@ impl Tracker {
             };
             // before
             let (f0, _) = obs[0];
-            for f in f0.saturating_sub(cfg.hold_before).max(s0)..f0 {
+            // A face first seen within ~1 s of a scene's start was almost surely there from the
+            // very first frame (the first picture is the one a player shows as the thumbnail).
+            let back = if f0 - s0 <= cfg.hold_before * 2 {
+                f0 - s0
+            } else {
+                cfg.hold_before
+            };
+            for f in f0.saturating_sub(back).max(s0)..f0 {
                 items.push((f, hold_box(&obs, 0, (f0 - f) as f32, false, cfg)));
             }
             for (pi, pair) in obs.windows(2).enumerate() {

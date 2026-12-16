@@ -694,14 +694,46 @@ dialog h2 {
   inset: 0;
   width: 100%;
   height: calc(100% - 54px);
-  cursor: crosshair;
+  pointer-events: none;
   touch-action: none;
 }
-.review-overlay rect {
-  fill: rgb(255 208 48 / 0.25);
+.review-overlay.drawing {
+  pointer-events: auto;
+  cursor: crosshair;
+}
+.review-overlay rect,
+.review-overlay ellipse {
+  fill: rgb(255 208 48 / 0.28);
   stroke: var(--accent);
   stroke-width: 3;
   vector-effect: non-scaling-stroke;
+}
+.review-overlay ellipse.off {
+  fill: rgb(150 150 150 / 0.12);
+  stroke: #999;
+  stroke-dasharray: 6 5;
+}
+.review-overlay ellipse.doubt {
+  stroke: var(--warn);
+}
+.review-overlay ellipse.manual {
+  stroke: #46d36b;
+  fill: rgb(70 211 107 / 0.25);
+}
+.review-overlay ellipse.hl {
+  stroke-width: 6;
+}
+.review-overlay #kbBox:focus {
+  outline: none;
+  stroke: #fff;
+  stroke-width: 4;
+}
+button.linkish {
+  all: unset;
+  cursor: pointer;
+  color: var(--link, var(--accent));
+  text-decoration: underline;
+  margin-right: 6px;
 }
 .seg-row {
   display: flex;
