@@ -19,6 +19,10 @@ fn main() {
                 "strong_multi_score" => cfg.strong_multi_score = f,
                 "loose_agree_score" => cfg.loose_agree_score = f,
                 "loose_score" => cfg.loose_score = f,
+                "small_frac" => cfg.small_frac = f,
+                "small_la" => cfg.small_loose_agree_score = f,
+                "small_ls" => cfg.small_loose_score = f,
+                "loose_hits" => cfg.loose_hits = f as u32,
                 "scene_min_frames" => cfg.scene_min_frames = f as u32,
                 "max_gap" => cfg.max_gap = f as u32,
                 "hold" => {

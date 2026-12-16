@@ -47,6 +47,13 @@ pub struct TrackerConfig {
     pub loose_agree_score: f32,
     /// ...or any single hit with at least this score.
     pub loose_score: f32,
+    /// Faces narrower than this fraction of `frame_min_dim` use the (more lenient) `small_*`
+    /// loose thresholds: a small false box costs almost nothing, a missed small face is a leak.
+    pub small_frac: f32,
+    pub small_loose_agree_score: f32,
+    pub small_loose_score: f32,
+    /// Number of loose hits (see above) a non-strong track needs in a face scene.
+    pub loose_hits: u32,
     /// A scene needs this many frames with a strong detection to count as a "face scene".
     pub scene_min_frames: u32,
     /// Shorter frame side in px; 0 disables the size rule below.
@@ -71,6 +78,10 @@ impl Default for TrackerConfig {
             strong_multi_score: 70.0,
             loose_agree_score: 35.0,
             loose_score: 65.0,
+            small_frac: 0.0,
+            small_loose_agree_score: 26.0,
+            small_loose_score: 45.0,
+            loose_hits: 1,
             scene_min_frames: 12,
             frame_min_dim: 0.0,
             big_frac: 0.9,
@@ -87,6 +98,9 @@ impl TrackerConfig {
             hold_before: 12,
             hold_after: 12,
             min_hits: 1,
+            // lenient loose thresholds: a missed face is a leak, a stray box is only ugly
+            loose_agree_score: 28.0,
+            loose_score: 45.0,
             match_dist: 1.0,
             scene_gate: true,
             frame_min_dim: min_dim as f32,
@@ -96,8 +110,8 @@ impl TrackerConfig {
     }
 
     fn with_fps(mut self, fps: f32) -> Self {
-        // keep holds around 0.4 s at any frame rate
-        let h = (fps * 0.4).round().clamp(6.0, 30.0) as u32;
+        // keep holds around 0.47 s at any frame rate
+        let h = (fps * 0.47).round().clamp(6.0, 30.0) as u32;
         self.hold_before = h;
         self.hold_after = h;
         self
@@ -319,9 +333,19 @@ impl Tracker {
             return false;
         }
         ns >= 1
-            || t.obs.iter().any(|(_, b)| {
-                (b.agree >= 1 && b.score >= cfg.loose_agree_score) || b.score >= cfg.loose_score
-            })
+            || t.obs
+                .iter()
+                .filter(|(_, b)| {
+                    let small = cfg.frame_min_dim > 0.0 && b.w < cfg.small_frac * cfg.frame_min_dim;
+                    let (la, ls) = if small {
+                        (cfg.small_loose_agree_score, cfg.small_loose_score)
+                    } else {
+                        (cfg.loose_agree_score, cfg.loose_score)
+                    };
+                    (b.agree >= 1 && b.score >= la) || b.score >= ls
+                })
+                .count() as u32
+                >= cfg.loose_hits
     }
 
     /// Finish and build the full-hindsight plan (interpolation, hold before/after).

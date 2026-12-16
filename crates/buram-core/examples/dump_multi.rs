@@ -28,8 +28,21 @@ fn main() {
         .unwrap();
     let mut so = ch.stdout.take().unwrap();
     let fsz = w * h * 4;
+    let scales: Option<Vec<u32>> = std::env::var("SCALES")
+        .ok()
+        .map(|s| s.split(',').map(|v| v.parse().unwrap()).collect());
+    let alt: usize = std::env::var("HI_STRIDE")
+        .ok()
+        .map(|v| v.parse().unwrap())
+        .unwrap_or(1);
     let mut dets: Vec<MultiYuNet> = (0..threads)
-        .map(|_| MultiYuNet::load(model).unwrap())
+        .map(|_| {
+            let mut m = MultiYuNet::load(model).unwrap();
+            if let Some(s) = &scales {
+                m.scales = s.clone();
+            }
+            m
+        })
         .collect();
     let mut cuts = SceneCutDetector::default();
     let (mut frames, mut cutlist, mut idx) = (Vec::<String>::new(), Vec::<usize>::new(), 0usize);
@@ -53,9 +66,10 @@ fn main() {
         }
         let mut res = vec![String::new(); bufs.len()];
         std::thread::scope(|s| {
-            for ((r, b), d) in res.iter_mut().zip(&bufs).zip(dets.iter_mut()) {
+            for (i, ((r, b), d)) in res.iter_mut().zip(&bufs).zip(dets.iter_mut()).enumerate() {
+                let full = (idx + i) % alt == 0;
                 s.spawn(move || {
-                    let v = d.detect_rgba(b, w as u32, h as u32).unwrap();
+                    let v = d.detect_rgba_opt(b, w as u32, h as u32, full).unwrap();
                     let js: Vec<String> = v
                         .iter()
                         .map(|f| {

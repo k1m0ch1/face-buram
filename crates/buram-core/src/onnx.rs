@@ -646,6 +646,16 @@ impl Runner {
         buf.copy_from_slice(input);
         live.insert(m.input, (shape.to_vec(), buf));
         for (ni, n) in m.nodes.iter().enumerate() {
+            // ReLU on a tensor nobody reads afterwards: do it in place (saves a full memory pass)
+            if n.op == "Relu" && n.inputs.len() == 1 && m.last_use[n.inputs[0]] == ni {
+                if let Some((sh, mut b)) = live.remove(&n.inputs[0]) {
+                    for v in b.iter_mut() {
+                        *v = v.max(0.0);
+                    }
+                    live.insert(n.outputs[0], (sh, b));
+                    continue;
+                }
+            }
             let out = self.exec(m, n, &live)?;
             live.insert(n.outputs[0], out);
             for &i in &n.inputs {

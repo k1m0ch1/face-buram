@@ -251,10 +251,26 @@ impl MultiYuNet {
     /// Detect on a full-size RGBA frame. Boxes are in source pixels, sorted best first
     /// (more agreeing scales, then higher score).
     pub fn detect_rgba(&mut self, rgba: &[u8], w: u32, h: u32) -> Result<Vec<FaceBox>, OnnxError> {
+        self.detect_rgba_opt(rgba, w, h, true)
+    }
+
+    /// Like [`MultiYuNet::detect_rgba`]; with `full == false` the single most expensive (largest)
+    /// scale is skipped. Video callers alternate `full` between frames (the tracker bridges the
+    /// frames in between), which makes the accurate detector much faster at nearly equal recall.
+    pub fn detect_rgba_opt(
+        &mut self,
+        rgba: &[u8],
+        w: u32,
+        h: u32,
+        full: bool,
+    ) -> Result<Vec<FaceBox>, OnnxError> {
         let mut per: Vec<Vec<FaceBox>> = Vec::with_capacity(self.scales.len());
+        let biggest = self.scales.iter().copied().max().unwrap_or(0);
         for &side in &self.scales {
             // scales larger than the frame add nothing but cost
-            if side > w.max(h) * 5 / 4 && !per.is_empty() {
+            if (!full && side == biggest && self.scales.len() > 1)
+                || (side > w.max(h) * 5 / 4 && !per.is_empty())
+            {
                 per.push(Vec::new());
                 continue;
             }

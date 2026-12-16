@@ -80,11 +80,17 @@ impl Det {
     }
 
     /// Detect on a frame already scaled to `detect_size` (format per `scan_format`).
-    pub fn detect_scaled(&mut self, buf: &[u8], w: u32, h: u32, sw: u32, sh: u32) -> Vec<FaceBox> {
+    pub fn detect_scaled(
+        &mut self,
+        buf: &[u8],
+        (w, h): (u32, u32),
+        (sw, sh): (u32, u32),
+        full: bool,
+    ) -> Vec<FaceBox> {
         match self {
             Det::Pico(p) => p.detect_gray(buf, w, h, sw, sh),
             Det::Yunet(y) => y.detect_rgba_scaled(buf, w, h, sw, sh).unwrap_or_default(),
-            Det::Multi(m) => m.detect_rgba(buf, w, h).unwrap_or_default(),
+            Det::Multi(m) => m.detect_rgba_opt(buf, w, h, full).unwrap_or_default(),
         }
     }
 

@@ -148,6 +148,8 @@ fn scan(args: &Args, setup: &Setup, info: &Info) -> Result<Plan> {
     let fsize = (dw * dh) as usize * bpp;
     let threads = args.threads();
     let stride = args.stride(setup.detect.kind) as u64;
+    // accurate mode: the costliest scale runs on every `hi_every`-th detection only
+    let hi_every = args.hi_every(setup.detect.kind) as u64;
 
     let mut child = spawn_scan_decoder(args.input(), dw, dh, pix)?;
     let mut stdout = child.stdout.take().unwrap();
@@ -166,6 +168,7 @@ fn scan(args: &Args, setup: &Setup, info: &Info) -> Result<Plan> {
     while !eof {
         // fill a batch: `kinds[i]` = (kept for detection, starts a new scene)
         let mut kinds: Vec<(bool, bool)> = Vec::new();
+        let mut fulls: Vec<bool> = Vec::new();
         let mut kept = 0usize;
         while kept < batch_len {
             let detect_this = idx % stride == 0;
@@ -185,6 +188,7 @@ fn scan(args: &Args, setup: &Setup, info: &Info) -> Result<Plan> {
             };
             if detect_this {
                 kept += 1;
+                fulls.push(idx % (stride * hi_every) == 0);
             }
             kinds.push((detect_this, cut));
             idx += 1;
@@ -197,14 +201,17 @@ fn scan(args: &Args, setup: &Setup, info: &Info) -> Result<Plan> {
             let bufs_ref = &bufs;
             let (sw, sh) = (info.w, info.h);
             std::thread::scope(|s| {
-                for ((res_chunk, slot_chunk), det) in results
+                for (((res_chunk, slot_chunk), full_chunk), det) in results
                     .chunks_mut(per)
                     .zip(slots.chunks(per))
+                    .zip(fulls.chunks(per))
                     .zip(detectors.iter_mut())
                 {
                     s.spawn(move || {
-                        for (r, &slot) in res_chunk.iter_mut().zip(slot_chunk) {
-                            *r = det.detect_scaled(&bufs_ref[slot], dw, dh, sw, sh);
+                        for ((r, &slot), &full) in
+                            res_chunk.iter_mut().zip(slot_chunk).zip(full_chunk)
+                        {
+                            *r = det.detect_scaled(&bufs_ref[slot], (dw, dh), (sw, sh), full);
                         }
                     });
                 }
