@@ -60,6 +60,16 @@ pub struct TrackerConfig {
     pub frame_min_dim: f32,
     /// Boxes wider than this fraction of `frame_min_dim` are almost never faces (walls, food, floors).
     pub big_frac: f32,
+    /// Tracks whose median width exceeds this fraction of `frame_min_dim` need a *strong* hit
+    /// (cross-scale agreement + high score): a big single-scale box is a pan/floor/pot, not a face.
+    pub large_frac: f32,
+    /// Detections wider than this fraction of `frame_min_dim` do not make their scene a "face scene".
+    pub scene_big_frac: f32,
+    /// While a box is only held or interpolated (no detection) it grows by this fraction of its
+    /// size per frame of distance to the nearest real detection (head motion between detections
+    /// moves the face out of a static box), up to `grow_cap`.
+    pub grow_rate: f32,
+    pub grow_cap: f32,
 }
 
 impl Default for TrackerConfig {
@@ -85,6 +95,10 @@ impl Default for TrackerConfig {
             scene_min_frames: 12,
             frame_min_dim: 0.0,
             big_frac: 0.9,
+            large_frac: 0.0,
+            scene_big_frac: 0.9,
+            grow_rate: 0.0,
+            grow_cap: 0.0,
         }
     }
 }
@@ -104,6 +118,10 @@ impl TrackerConfig {
             match_dist: 1.0,
             scene_gate: true,
             frame_min_dim: min_dim as f32,
+            large_frac: 0.28,
+            scene_big_frac: 0.28,
+            grow_rate: 0.15,
+            grow_cap: 1.0,
             ..Self::default()
         }
         .with_fps(fps)
@@ -425,6 +443,13 @@ impl Tracker {
                 .iter()
                 .any(|(_, b)| b.agree >= cfg.strong_agree && b.score >= 85.0);
         }
+        if cfg.large_frac > 0.0
+            && cfg.frame_min_dim > 0.0
+            && med_w > cfg.large_frac * cfg.frame_min_dim
+            && ns == 0
+        {
+            return false;
+        }
         let scene_ok = face_scene.get(t.scene as usize).copied().unwrap_or(false);
         if !scene_ok && ns < 3 {
             return false;
@@ -453,18 +478,17 @@ impl Tracker {
         Plan::from_tracks(n as usize, &tracks)
     }
 
-    /// Like [`Tracker::finish`] but keeps the accepted tracks apart (for export / manual review).
-    pub fn finish_tracks(self) -> Vec<PlanTrack> {
-        let n = self.frame;
+    /// Per-scene "face scene" flags: enough frames with a strong, non-giant detection.
+    fn face_scenes(&self) -> Vec<bool> {
         let cfg = &self.cfg;
         let nscenes = self.cuts.len() + 1;
-        // per scene: number of frames with at least one strong, non-giant detection
         let mut strong_frames = vec![0u32; nscenes];
         if cfg.scene_gate {
             let mut seen: Vec<(u32, u32)> = Vec::new(); // (scene, frame)
             for t in &self.tracks {
                 for (f, b) in &t.obs {
-                    let giant = cfg.frame_min_dim > 0.0 && b.w > cfg.big_frac * cfg.frame_min_dim;
+                    let giant = cfg.frame_min_dim > 0.0
+                        && b.w > cfg.scene_big_frac.min(cfg.big_frac) * cfg.frame_min_dim;
                     if b.agree >= cfg.strong_agree && b.score >= cfg.strong_multi_score && !giant {
                         seen.push((t.scene, *f));
                     }
@@ -476,10 +500,32 @@ impl Tracker {
                 strong_frames[sc as usize] += 1;
             }
         }
-        let face_scene: Vec<bool> = strong_frames
+        strong_frames
             .iter()
             .map(|&c| c >= cfg.scene_min_frames)
-            .collect();
+            .collect()
+    }
+
+    fn median_w(t: &Track) -> f32 {
+        let mut ws: Vec<f32> = t.obs.iter().map(|(_, b)| b.w).collect();
+        ws.sort_by(|a, b| a.total_cmp(b));
+        ws[ws.len() / 2]
+    }
+
+    /// Whether each raw track (same order as [`Tracker::raw_tracks`]) is accepted. Dev/analysis only.
+    pub fn accepted_flags(&self) -> Vec<bool> {
+        let face_scene = self.face_scenes();
+        self.tracks
+            .iter()
+            .map(|t| self.accepted(t, Self::median_w(t), &face_scene))
+            .collect()
+    }
+
+    /// Like [`Tracker::finish`] but keeps the accepted tracks apart (for export / manual review).
+    pub fn finish_tracks(self) -> Vec<PlanTrack> {
+        let n = self.frame;
+        let cfg = &self.cfg;
+        let face_scene = self.face_scenes();
 
         let mut out: Vec<PlanTrack> = Vec::new();
         for t in &self.tracks {
@@ -498,7 +544,7 @@ impl Tracker {
             // before
             let (f0, b0) = obs[0];
             for f in f0.saturating_sub(cfg.hold_before).max(s0)..f0 {
-                items.push((f, b0));
+                items.push((f, grow(&b0, (f0 - f) as f32, cfg)));
             }
             for pair in obs.windows(2) {
                 let ((fa, a), (fb, b)) = (pair[0], pair[1]);
@@ -510,22 +556,23 @@ impl Tracker {
                 if gap <= cfg.max_gap {
                     for f in fa + 1..fb {
                         let u = (f - fa) as f32 / (fb - fa) as f32;
-                        items.push((f, lerp(&a, &b, u)));
+                        let k = (f - fa).min(fb - f) as f32;
+                        items.push((f, grow(&lerp(&a, &b, u), k, cfg)));
                     }
                 } else {
                     // too long to trust interpolation: hold both ends, leave the middle alone
                     for f in fa + 1..(fa + 1 + cfg.hold_after).min(fb) {
-                        items.push((f, a));
+                        items.push((f, grow(&a, (f - fa) as f32, cfg)));
                     }
                     for f in fb.saturating_sub(cfg.hold_before).max(fa + 1)..fb {
-                        items.push((f, b));
+                        items.push((f, grow(&b, (fb - f) as f32, cfg)));
                     }
                 }
             }
             let (fl, bl) = *obs.last().unwrap();
             items.push((fl, bl));
             for f in fl + 1..(fl + 1 + cfg.hold_after).min(s1) {
-                items.push((f, bl));
+                items.push((f, grow(&bl, (f - fl) as f32, cfg)));
             }
             items.retain(|(f, _)| *f < n);
             items.sort_by_key(|(f, _)| *f);
@@ -539,6 +586,16 @@ impl Tracker {
         }
         out
     }
+}
+
+/// Grow a held/interpolated box `k` frames away from a real detection (see `grow_rate`).
+fn grow(b: &FaceBox, k: f32, cfg: &TrackerConfig) -> FaceBox {
+    let g = (cfg.grow_rate * k).min(cfg.grow_cap);
+    if g <= 0.0 {
+        return *b;
+    }
+    let (w, h) = (b.w * (1.0 + g), b.h * (1.0 + g));
+    FaceBox::new(b.cx() - w * 0.5, b.cy() - h * 0.5, w, h, b.score).with_agree(b.agree)
 }
 
 fn lerp(a: &FaceBox, b: &FaceBox, u: f32) -> FaceBox {
@@ -735,6 +792,27 @@ mod tests {
         let plan = Plan::from_tracks(30, &[back]);
         assert_eq!(plan.frame(5).len(), 1);
         assert!(plan.frame(29).is_empty());
+    }
+
+    #[test]
+    fn held_boxes_grow_with_distance_from_detection() {
+        let mut frames = vec![vec![]; 30];
+        for f in [10usize, 11] {
+            frames[f] = vec![fb(100.0, 100.0, 40.0, 99.0)];
+        }
+        let mut c = cfg();
+        c.hold_after = 6;
+        c.grow_rate = 0.1;
+        c.grow_cap = 0.5;
+        let mut t = Tracker::new(c);
+        for f in &frames {
+            t.push(f);
+        }
+        let p = t.finish();
+        let w = |f: usize| p.frame(f)[0].w;
+        assert_eq!(w(11), 40.0);
+        assert!(w(13) > w(12) && w(12) > 40.0);
+        assert!((w(17) - 60.0).abs() < 0.01, "capped at +50 %: {}", w(17));
     }
 
     #[test]

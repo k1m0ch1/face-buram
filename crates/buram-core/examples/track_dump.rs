@@ -22,6 +22,11 @@ fn main() {
                 "small_frac" => cfg.small_frac = f,
                 "small_la" => cfg.small_loose_agree_score = f,
                 "small_ls" => cfg.small_loose_score = f,
+                "large_frac" => cfg.large_frac = f,
+                "scene_big_frac" => cfg.scene_big_frac = f,
+                "grow_rate" => cfg.grow_rate = f,
+                "grow_cap" => cfg.grow_cap = f,
+                "big_frac" => cfg.big_frac = f,
                 "loose_hits" => cfg.loose_hits = f as u32,
                 "scene_min_frames" => cfg.scene_min_frames = f as u32,
                 "max_gap" => cfg.max_gap = f as u32,
@@ -47,6 +52,7 @@ fn main() {
     }
     if let Some(path) = a.get(6) {
         let mut o = String::from("[");
+        let acc = t.accepted_flags();
         for (i, (sc, obs)) in t.raw_tracks().iter().enumerate() {
             if i > 0 {
                 o.push(',');
@@ -60,7 +66,7 @@ fn main() {
                     )
                 })
                 .collect();
-            o.push_str(&format!("[{sc},[{}]]", v.join(",")));
+            o.push_str(&format!("[{sc},[{}],{}]", v.join(","), acc[i] as u8));
         }
         o.push(']');
         std::fs::write(path, o).unwrap();
