@@ -7,9 +7,8 @@ rostyq/pico-detect (<https://github.com/rostyq/pico-detect>, MIT,
 Copyright (c) 2023 Rostyslav Bohomaz). The detection algorithm in `buram-core` is our own
 re-implementation reading this binary format.
 
-## YuNet face detector (`crates/buram-core/models/yunet.onnx`, `web/public/models/yunet.onnx`)
+## YuNet face detector (`crates/buram-core/models/yunet.onnx`)
 `face_detection_yunet_2023mar.onnx` from the OpenCV Model Zoo
 (<https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet>, MIT), a tiny CNN
 by Wei Wu et al. / Shiqi Yu (libfacedetection, <https://github.com/ShiqiYu/libfacedetection>).
-It is run by our own pure-Rust ONNX executor (`buram-core::onnx`). The CLI embeds it; the web app
-downloads it only after the user agrees.
+It is run by our own pure-Rust ONNX executor (`buram-core::onnx`). Both the CLI and the wasm build embed it (nothing is downloaded).
