@@ -1,4 +1,4 @@
-// Node smoke test of the built wasm: detect + censor on real pixels (needs ffmpeg + a local fixture).
+// Node smoke test of the built wasm: detect + censor on real pixels (needs ffmpeg; fixture is committed).
 import { readFileSync, existsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import assert from "node:assert/strict";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const fixture = join(root, "crates/buram-core/tests/data/lena.png");
+const fixture = join(root, "crates/buram-core/tests/fixtures/astronaut.png");
 const wasmDir = join(root, "web/src/wasm");
 const mod = await import(pathToFileURL(join(wasmDir, "buram.js")).href);
 const { Engine, VideoTracker, version } = mod;
@@ -26,10 +26,7 @@ const plan = t.finish();
 assert.equal(plan.frames(), 6);
 assert.ok(plan.boxes_at(5).length >= 5, "hold-after");
 
-if (!existsSync(fixture)) {
-  console.log("fixture missing, skipping pixel test");
-  process.exit(0);
-}
+assert.ok(existsSync(fixture), "committed fixture missing: " + fixture);
 const [w, h] = [512, 512];
 const rgba = new Uint8Array(
   execFileSync("ffmpeg", ["-v", "error", "-i", fixture, "-f", "rawvideo", "-pix_fmt", "rgba", "-"], { maxBuffer: 1 << 28 }),
@@ -41,6 +38,15 @@ assert.ok(eng.detect(rgba, w, h).length >= 5, "PICO fallback found nothing");
 eng.use_accurate(true);
 console.log("boxes", Array.from(boxes).map((v) => Math.round(v)));
 assert.ok(boxes.length >= 5, "no face detected");
+{
+  // the astronaut's face is around x 175..250, y 30..115
+  let hit = false;
+  for (let i = 0; i + 4 < boxes.length; i += 5) {
+    const cx = boxes[i] + boxes[i + 2] / 2, cy = boxes[i + 1] + boxes[i + 3] / 2;
+    if (cx > 170 && cx < 260 && cy > 30 && cy < 130) hit = true;
+  }
+  assert.ok(hit, "face not at the expected place");
+}
 const before = rgba.slice();
 eng.censor(rgba, w, h, boxes);
 let changed = 0;

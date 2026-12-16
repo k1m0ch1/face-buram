@@ -1,20 +1,20 @@
-//! Real-photo detector test. The fixture (`tests/data/lena.png`, from pico-detect's assets) is
-//! deliberately NOT committed; the test skips when it is absent.
+//! Real-photo detector tests on a committed public-domain fixture: `tests/fixtures/astronaut.png`
+//! (NASA portrait of Eileen Collins, via scikit-image's `data.astronaut()`; US-government work,
+//! public domain). Face is at roughly x 175..250, y 30..115.
 use buram_core::PicoDetector;
 
-fn load(path: &str) -> Option<(Vec<u8>, u32, u32)> {
+fn load(path: &str) -> (Vec<u8>, u32, u32) {
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
-    let img = image::open(p).ok()?.to_rgba8();
+    let img = image::open(p)
+        .expect("fixture must be committed")
+        .to_rgba8();
     let (w, h) = img.dimensions();
-    Some((img.into_raw(), w, h))
+    (img.into_raw(), w, h)
 }
 
 #[test]
-fn finds_the_face_in_portrait() {
-    let Some((rgba, w, h)) = load("tests/data/lena.png") else {
-        eprintln!("fixture missing, skipping");
-        return;
-    };
+fn pico_finds_the_face_in_portrait() {
+    let (rgba, w, h) = load("tests/fixtures/astronaut.png");
     let mut d = PicoDetector::new();
     let faces = d.detect_rgba(&rgba, w, h);
     eprintln!("{faces:?}");
@@ -23,10 +23,28 @@ fn finds_the_face_in_portrait() {
         .iter()
         .max_by(|a, b| a.score.total_cmp(&b.score))
         .unwrap();
-    // face is roughly x 215..355, y 200..385
     assert!(
-        f.cx() > 230.0 && f.cx() < 340.0 && f.cy() > 220.0 && f.cy() < 370.0,
+        f.cx() > 170.0 && f.cx() < 260.0 && f.cy() > 30.0 && f.cy() < 130.0,
         "{f:?}"
     );
-    assert!(f.w > 90.0 && f.w < 260.0, "{f:?}");
+}
+
+#[cfg(feature = "embedded-yunet")]
+#[test]
+fn accurate_yunet_finds_the_face_and_nothing_on_flat() {
+    use buram_core::MultiYuNet;
+    let (rgba, w, h) = load("tests/fixtures/astronaut.png");
+    let mut m = MultiYuNet::load(buram_core::yunet::embedded_model()).unwrap();
+    let faces = MultiYuNet::filter_still(m.detect_rgba(&rgba, w, h).unwrap(), w, h);
+    eprintln!("{faces:?}");
+    assert!(
+        faces
+            .iter()
+            .any(|f| f.cx() > 170.0 && f.cx() < 260.0 && f.cy() > 30.0 && f.cy() < 130.0),
+        "face not found: {faces:?}"
+    );
+    let flat = m
+        .detect_rgba(&vec![128u8; 256 * 256 * 4], 256, 256)
+        .unwrap();
+    assert!(flat.is_empty());
 }

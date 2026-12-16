@@ -7,7 +7,10 @@ import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const outDir = join(root, "web/src/wasm");
-const raw = join(root, "target/wasm32-unknown-unknown/wasm/buram_wasm.wasm");
+const targetDir = process.env.CARGO_TARGET_DIR
+  ? resolve(process.env.CARGO_TARGET_DIR)
+  : join(root, "target");
+const raw = join(targetDir, "wasm32-unknown-unknown/wasm/buram_wasm.wasm");
 const env = { ...process.env, RUSTFLAGS: `${process.env.RUSTFLAGS ?? ""} -C target-feature=+simd128`.trim(), PATH: `${process.env.USERPROFILE ?? ""}/.cargo/bin${process.platform === "win32" ? ";" : ":"}${process.env.PATH}` };
 const run = (cmd, args, opts = {}) => execFileSync(cmd, args, { stdio: "inherit", cwd: root, env, ...opts });
 
