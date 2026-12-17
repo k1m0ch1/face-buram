@@ -91,6 +91,20 @@ pub struct TrackerConfig {
     /// Large tracks with at least 5 detections need this fraction of them strong: a real big
     /// face is confirmed by several scales on most frames, a floor/wall box only now and then.
     pub large_strong_frac: f32,
+    /// Track with no strong hit, fewer than `weak_agree_frac` of its hits confirmed by another
+    /// scale and a best score below `weak_max_score` is rejected (0 disables).
+    pub weak_agree_frac: f32,
+    pub weak_max_score: f32,
+    /// A track wider than `big_frac` needs `big_hits` detections with `agree >= strong_agree`
+    /// and a score of at least `big_score`.
+    pub big_score: f32,
+    pub big_hits: u32,
+    /// Non-strong tracks with at least `link_min_len` detections must start or end next to a
+    /// strong track of the same scene (within `link_dt` frames and `link_dist` face widths):
+    /// real faces are continuations of confidently seen faces, clutter usually floats alone.
+    pub link_min_len: u32,
+    pub link_dt: u32,
+    pub link_dist: f32,
 }
 
 impl Default for TrackerConfig {
@@ -129,6 +143,13 @@ impl Default for TrackerConfig {
             agree_free_strong: 3,
             large_strong_hits: 1,
             large_strong_frac: 0.0,
+            weak_agree_frac: 0.0,
+            weak_max_score: 0.0,
+            big_score: 85.0,
+            big_hits: 1,
+            link_min_len: 0,
+            link_dt: 40,
+            link_dist: 1.2,
         }
     }
 }
@@ -153,7 +174,11 @@ impl TrackerConfig {
             grow_rate: 0.25,
             grow_cap: 1.5,
             weak_grow_cap: 1.5,
-            grow_max_frac: 0.0,
+            grow_max_frac: 0.55,
+            // a face-sized box is 15-30 % of the short side; wider ones need repeated strong hits
+            big_frac: 0.4,
+            big_hits: 5,
+            big_score: 88.0,
             vel_min: 0.15,
             ..Self::default()
         }
@@ -474,7 +499,9 @@ impl Tracker {
             return t
                 .obs
                 .iter()
-                .any(|(_, b)| b.agree >= cfg.strong_agree && b.score >= 85.0);
+                .filter(|(_, b)| b.agree >= cfg.strong_agree && b.score >= cfg.big_score)
+                .count()
+                >= cfg.big_hits.max(1) as usize;
         }
         if cfg.large_frac > 0.0
             && cfg.frame_min_dim > 0.0
@@ -490,6 +517,19 @@ impl Tracker {
             if (n_ag as f32) < cfg.min_agree_frac * t.obs.len() as f32 {
                 return false;
             }
+        }
+        if cfg.weak_agree_frac > 0.0 && ns == 0 && t.best_score < cfg.weak_max_score {
+            let n_ag = t.obs.iter().filter(|(_, b)| b.agree >= 1).count();
+            if (n_ag as f32) < cfg.weak_agree_frac * t.obs.len() as f32 {
+                return false;
+            }
+        }
+        if cfg.link_min_len > 0
+            && ns == 0
+            && t.obs.len() as u32 >= cfg.link_min_len
+            && !self.linked_to_strong(t)
+        {
+            return false;
         }
         let scene_ok = face_scene.get(t.scene as usize).copied().unwrap_or(false);
         if !scene_ok && ns < 3 {
@@ -509,6 +549,26 @@ impl Tracker {
                 })
                 .count() as u32
                 >= cfg.loose_hits
+    }
+
+    /// Whether the track's first or last observation lies close (in time and space) to a strong
+    /// observation of another track in the same scene.
+    fn linked_to_strong(&self, t: &Track) -> bool {
+        let cfg = &self.cfg;
+        let ends = [t.obs[0], *t.obs.last().unwrap()];
+        self.tracks.iter().any(|o| {
+            o.scene == t.scene
+                && o.obs.iter().any(|(fo, bo)| {
+                    bo.agree >= cfg.strong_agree
+                        && bo.score >= cfg.strong_multi_score
+                        && ends.iter().any(|(fe, be)| {
+                            fo.abs_diff(*fe) <= cfg.link_dt
+                                && ((bo.cx() - be.cx()).powi(2) + (bo.cy() - be.cy()).powi(2))
+                                    .sqrt()
+                                    <= cfg.link_dist * bo.w.max(be.w)
+                        })
+                })
+        })
     }
 
     /// Finish and build the full-hindsight plan (interpolation, hold before/after).
