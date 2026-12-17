@@ -48,3 +48,20 @@ fn accurate_yunet_finds_the_face_and_nothing_on_flat() {
         .unwrap();
     assert!(flat.is_empty());
 }
+
+/// F1-01: on frames smaller than the larger scales, the face must still reach the agreement
+/// (`agree >= 2`) the tracker demands for a strong hit.
+#[cfg(feature = "embedded-yunet")]
+#[test]
+fn small_frames_still_reach_full_agreement() {
+    use buram_core::MultiYuNet;
+    let (rgba, w, h) = load("tests/fixtures/astronaut.png");
+    assert!(w.max(h) <= 640, "fixture is meant to be a small frame");
+    let mut m = MultiYuNet::load(buram_core::yunet::embedded_model()).unwrap();
+    let faces = m.detect_rgba(&rgba, w, h).unwrap();
+    let best = faces
+        .iter()
+        .find(|f| f.cx() > 170.0 && f.cx() < 260.0 && f.cy() > 30.0 && f.cy() < 130.0)
+        .expect("face found");
+    assert!(best.agree >= 2, "agree = {} on a small frame", best.agree);
+}

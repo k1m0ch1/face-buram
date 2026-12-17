@@ -324,16 +324,26 @@ impl MultiYuNet {
     ) -> Result<Vec<FaceBox>, OnnxError> {
         let mut per: Vec<Vec<FaceBox>> = Vec::with_capacity(self.scales.len());
         let biggest = self.scales.iter().copied().max().unwrap_or(0);
+        // Scales skipped because the frame is too small for them cannot disagree with anything,
+        // so a box every scale that *did* run agrees on is credited with their votes. Without
+        // this, frames below ~1500 px could never reach the agreement the tracker demands and
+        // every track was rejected (F1-01).
+        let mut too_big = 0usize;
+        let mut ran = 0usize;
         for &side in &self.scales {
             // scales larger than the frame add nothing but cost
-            if (!full && side == biggest && self.scales.len() > 1)
-                || (side > w.max(h) * 5 / 4 && !per.is_empty())
-            {
+            if side > w.max(h) * 5 / 4 && !per.is_empty() {
+                too_big += 1;
+                per.push(Vec::new());
+                continue;
+            }
+            if !full && side == biggest && self.scales.len() > 1 {
                 per.push(Vec::new());
                 continue;
             }
             self.net.params.input_side = side;
             per.push(self.net.detect_rgba(rgba, w, h)?);
+            ran += 1;
         }
         let mut all: Vec<FaceBox> = Vec::new();
         for (i, list) in per.iter().enumerate() {
@@ -351,6 +361,11 @@ impl MultiYuNet {
                                 .any(|o| o.score >= self.floor && o.iou(b) > 0.4)
                     })
                     .count();
+                let agree = if agree + 1 >= ran {
+                    agree + too_big
+                } else {
+                    agree
+                };
                 all.push(b.with_agree(agree.min(255) as u8));
             }
         }
