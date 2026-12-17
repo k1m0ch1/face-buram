@@ -81,6 +81,16 @@ pub struct TrackerConfig {
     pub weak_grow_cap: f32,
     /// Grown boxes never get wider than this fraction of `frame_min_dim` (unless already wider).
     pub grow_max_frac: f32,
+    /// Gated mode: a track needs at least this fraction of its detections confirmed by another
+    /// scale (`agree >= 1`), unless it has `agree_free_strong` strong hits. Real faces fire at
+    /// several scales; floors, pans and sockets mostly fire at one. 0 disables.
+    pub min_agree_frac: f32,
+    pub agree_free_strong: u32,
+    /// Large tracks (median width > `large_frac`) need this many strong hits (not just one).
+    pub large_strong_hits: u32,
+    /// Large tracks with at least 5 detections need this fraction of them strong: a real big
+    /// face is confirmed by several scales on most frames, a floor/wall box only now and then.
+    pub large_strong_frac: f32,
 }
 
 impl Default for TrackerConfig {
@@ -115,6 +125,10 @@ impl Default for TrackerConfig {
             vel_span: 5,
             weak_grow_cap: 1e9,
             grow_max_frac: 0.0,
+            min_agree_frac: 0.0,
+            agree_free_strong: 3,
+            large_strong_hits: 1,
+            large_strong_frac: 0.0,
         }
     }
 }
@@ -465,9 +479,17 @@ impl Tracker {
         if cfg.large_frac > 0.0
             && cfg.frame_min_dim > 0.0
             && med_w > cfg.large_frac * cfg.frame_min_dim
-            && ns == 0
+            && (ns < cfg.large_strong_hits.max(1) as usize
+                || (t.obs.len() >= 5
+                    && (ns as f32) < cfg.large_strong_frac * t.obs.len() as f32))
         {
             return false;
+        }
+        if cfg.min_agree_frac > 0.0 && ns < cfg.agree_free_strong as usize {
+            let n_ag = t.obs.iter().filter(|(_, b)| b.agree >= 1).count();
+            if (n_ag as f32) < cfg.min_agree_frac * t.obs.len() as f32 {
+                return false;
+            }
         }
         let scene_ok = face_scene.get(t.scene as usize).copied().unwrap_or(false);
         if !scene_ok && ns < 3 {
